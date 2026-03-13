@@ -14,9 +14,10 @@ cargo run -- --help
 ```
 src/
   main.rs           CLI entrypoint (clap), 5 subcommands
-  fmt.rs            Shared formatting: tokens(), duration(), ellipsize()
+  fmt.rs            Shared formatting: tokens(), duration(), ellipsize(), cost()
   turns.rs          Turn model, extract_turns(), current_turn(), Signal enum, phase()
-  transcript.rs     Reads Claude Code transcript JSONL, deduplicates by message.id, sums usage
+  transcript.rs     Transcript JSONL analysis: per-turn token attribution, aggregate usage
+  pricing.rs        Estimated cost from ~/.agentops/pricing.json (user-editable, not hardcoded)
   cli/              Command handlers: live, sessions, inspect, summary
   ingest/           Hook ingestion from stdin
   models/           Domain types: Event, Session
@@ -30,6 +31,8 @@ src/
 - **Sessions are upserted from events.** `SessionStart` creates the row, `SessionEnd` marks it finished, other events ensure the row exists.
 - **Turn model.** A turn = `UserPromptSubmit` → [tool calls] → `Stop`. Turns track tool counts, bash commands, files touched, and signals (heuristics like bash-heavy, edit-heavy, read-only, repeated bash).
 - **Transcript-based token reporting.** Token data comes from Claude Code's transcript JSONL files, parsed at query time (not during ingestion). Deduplicates streaming chunks by `message.id`. Reports input, output, cache creation, and cache read tokens.
+- **Per-turn token attribution.** Transcript assistant messages are grouped between real user prompts (text blocks, not tool results) to compute per-turn usage. When transcript has more turns than hooks (pre-hook activity, compaction boundaries), later transcript turns are aligned to hook turns.
+- **Estimated cost from config file.** Pricing profiles live in `~/.agentops/pricing.json` (auto-created with defaults on first use). Model names from transcripts are matched by substring against profile patterns. No hardcoded prices in code — edit the JSON for new models or custom rates.
 - **tool_call_count counts PreToolUse only**, not Pre+Post pairs.
 
 ## Conventions
@@ -76,6 +79,34 @@ cargo run -- summary
 - `agentops live [--raw]` — turn-based live monitor (default) or raw hook event stream
 - `agentops sessions` — tabular session list
 - `agentops inspect <session> [--raw]` — turn-based session detail with signals (default) or raw event timeline
-- `agentops summary` — aggregate stats with token totals from transcripts
+- `agentops summary` — aggregate personal stats with token totals from transcripts
 
-Do not build: `top`, `waste-report`, org telemetry, dashboards, cost analytics.
+## UX direction
+
+Default views should be insight-oriented, not raw-event-oriented.
+
+- Prefer turn summaries over raw hook dumps
+- Prefer “what happened?” over “which hooks fired?”
+- Keep raw views behind `--raw`
+- Surface useful signals and session interpretation
+
+## Performance rule
+
+Keep `agentops ingest` extremely lightweight.
+Any heavier analysis (transcript parsing, token aggregation, turn summarization, estimated cost) should happen at query time.
+
+## Privacy/default capture
+
+Do not extract or surface full user prompts or assistant responses by default.
+Prefer metadata-first observability.
+
+## Do not build yet
+
+- `top`
+- `waste-report`
+- org/team telemetry
+- dashboards
+- SaaS/backend features
+- official billing analytics
+
+Estimated costs are labeled as estimates sourced from `~/.agentops/pricing.json`, not official billing.

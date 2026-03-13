@@ -202,6 +202,28 @@ Signal heuristics flag notable patterns:
 
 Token data comes from Claude Code's transcript JSONL files, parsed at query time. Reports input tokens, output tokens, cache creation tokens, and cache read tokens. Also extracts the model name.
 
+Per-turn token attribution groups all assistant messages between real user prompts in the transcript. When the transcript has more turns than hook events (common when hooks were wired mid-session), earlier transcript turns are skipped to align with hook data.
+
+---
+
+## 8. Estimated Cost
+
+Session and per-turn estimated costs are computed from token usage and a user-editable pricing config at `~/.agentops/pricing.json`. Created with defaults on first run. Model names from transcripts are matched by substring against profile patterns.
+
+```json
+{
+  "profiles": [
+    { "match": "opus", "name": "Claude Opus", "input": 15.0, "output": 75.0, "cache_write": 18.75, "cache_read": 1.5 },
+    { "match": "sonnet", "name": "Claude Sonnet", "input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.3 }
+  ],
+  "default_profile": "sonnet"
+}
+```
+
+Rates are per million tokens in USD. New model? Edit the JSON — no code changes needed.
+
+**These are estimates, not official billing.** Enterprise contracts, volume discounts, and internal billing may differ.
+
 ---
 
 # Architecture
@@ -261,6 +283,8 @@ All deliverables shipped plus extras:
 6. Aggregate summary with token totals (bonus)
 7. Transcript-based token reporting (bonus)
 8. Turn model with signal detection (bonus)
+9. Estimated session cost from pricing config (Phase 2)
+10. Per-turn token attribution and cost (Phase 2)
 
 ---
 
