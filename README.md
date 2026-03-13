@@ -110,17 +110,16 @@ Claude Code emits structured events via **hooks**.
 
 AgentOps listens to these events and converts them into an **event stream** that can be inspected in real time or queried later.
 
-Example events:
+Hook event types:
 
 ```
-session.started
-prompt.submitted
-tool.started
-tool.finished
-shell.started
-shell.finished
-compact.triggered
-session.finished
+SessionStart
+UserPromptSubmit
+PreToolUse
+PostToolUse
+PreCompact
+Stop
+SessionEnd
 ```
 
 These events are stored locally and correlated by `session_id`.
@@ -129,37 +128,32 @@ These events are stored locally and correlated by `session_id`.
 
 # Phase 1 Features (Personal Developer Tool)
 
-## 1. Live Session Monitor
+## 1. Hook Event Ingestion
 
-Watch what the agent is doing in real time.
-
-Example:
+AgentOps captures Claude Code hook events via stdin. Each invocation reads one JSON payload, writes to SQLite, and exits. Runs in the hot path of every hook — must be fast.
 
 ```
-agentops live
+echo '{"session_id":"abc123","cwd":"/repo",...}' | agentops ingest --hook-type PreToolUse
 ```
 
-Output:
-
-```
-Session: abc123
-Repo: payments-service
-Status: running
-
-Last actions:
-[09:41:12] prompt submitted
-[09:41:14] tool: Atlassian MCP started
-[09:41:15] tool: Atlassian MCP finished
-[09:41:17] read internal/billing/service.go
-[09:41:22] wrote internal/billing/plan.md
-[09:41:29] shell: go test ./...
-```
-
-This can run in a **side terminal**.
+Supports all 7 hook event types: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`, `SessionEnd`.
 
 ---
 
-## 2. Session List
+## 2. Live Session Monitor
+
+Watch what the agent is doing in real time. Default view is turn-based, showing the current turn number, phase (thinking/editing/running commands/exploring), elapsed time, tool summary, and signals.
+
+```
+agentops live
+agentops live --raw   # raw hook event stream
+```
+
+Runs in a **side terminal**, polls every 2 seconds.
+
+---
+
+## 3. Session List
 
 Show all recent Claude Code sessions.
 
@@ -167,200 +161,113 @@ Show all recent Claude Code sessions.
 agentops sessions
 ```
 
-Example output:
-
-```
-ID        Repo              Duration    Tokens
-abc123    payments-service  14m         210k
-def456    identity-api      6m          95k
-ghi789    monorepo          52m         1.4M
-```
-
----
-
-## 3. Token Leaderboard
-
-Find the most expensive sessions.
-
-```
-agentops top
-```
-
-Example:
-
-```
-Top token sessions this month
-
-1. billing investigation
-   tokens: 1.4M
-
-2. PFS-9432 implementation plan
-   tokens: 870k
-
-3. auth refactor
-   tokens: 510k
-```
+Tabular output with session ID, repo, status, event count, and tool call count.
 
 ---
 
 ## 4. Session Detail
 
-Inspect one specific session.
+Inspect one specific session. Default view shows session metadata, token totals (from transcript), activity summary across turns with tool breakdowns, signals, and bash commands. Supports prefix matching with ambiguity handling.
 
 ```
 agentops inspect abc123
-```
-
-Output:
-
-```
-Session: abc123
-Repo: payments-service
-Duration: 14m
-
-Tokens: 210k
-Tool calls: 12
-Shell commands: 3
-Files written: 5
-
-Timeline:
-09:41:12 prompt submitted
-09:41:14 tool: Atlassian MCP
-09:41:22 file edit: billing/service.go
-09:41:29 shell: go test
+agentops inspect abc123 --raw   # full event timeline
 ```
 
 ---
 
-## 5. Waste Indicators
+## 5. Aggregate Summary
 
-Basic heuristics to detect inefficient sessions.
-
-Examples:
-
-* repeated compaction events
-* long idle periods
-* repeated file scanning
-* excessive token bursts
-
-Example command:
+Cross-session stats: total sessions, events, tool calls, token usage (input/output/cache), top tools, top repos, and most active sessions.
 
 ```
-agentops waste-report
+agentops summary
 ```
 
-Output:
+---
 
-```
-Session abc123
-Repeated compaction: 4 times
+## 6. Turn Model & Signals
 
-Session ghi789
-High context load: 3.2M tokens read
-```
+Events are grouped into turns (UserPromptSubmit → tool calls → Stop). Each turn tracks tool counts, bash commands, and files touched.
+
+Signal heuristics flag notable patterns:
+* **bash-heavy** — 4+ Bash calls in a turn
+* **edit-heavy** — 4+ Edit calls in a turn
+* **read-only** — 3+ Reads with 0 Edits
+* **repeated bash** — same command 3+ times in a turn
+
+---
+
+## 7. Token Reporting
+
+Token data comes from Claude Code's transcript JSONL files, parsed at query time. Reports input tokens, output tokens, cache creation tokens, and cache read tokens. Also extracts the model name.
 
 ---
 
 # Architecture
 
+## Hook Wiring
+
+Configure in `~/.claude/settings.json` under the `hooks` key. Each event type maps to an async command:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "/path/to/agentops ingest --hook-type PreToolUse", "async": true }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "/path/to/agentops ingest --hook-type PostToolUse", "async": true }] }]
+  }
+}
+```
+
+Wire all 7 event types: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact, Stop, SessionEnd.
+
+---
+
 ## Event Ingestion
 
-AgentOps listens to Claude Code hooks.
-
-Possible events:
-
-* `SessionStart`
-* `UserPromptSubmit`
-* `PreToolUse`
-* `PostToolUse`
-* `PreCompact`
-* `Stop`
-* `SessionEnd`
-
-These events are converted into internal event objects.
+AgentOps reads hook JSON from stdin, writes an event to SQLite, upserts the session row, and exits. Each hook payload includes `session_id`, `cwd`, `hook_event_name`, `permission_mode`, and `transcript_path`. Tool hooks add `tool_name`, `tool_use_id`, `tool_input`.
 
 ---
 
 ## Local Storage
 
-Simple embedded store.
-
-Options:
-
-* SQLite
-* DuckDB
-* embedded log store
-
-Data stored:
-
-```
-sessions
-events
-token_usage
-tool_calls
-```
+SQLite database at `~/.agentops/data.db`. Two tables: `events` and `sessions`. Debug payload log at `~/.agentops/hook-debug.log` (always-on during early development).
 
 ---
 
 ## CLI Layer
 
-Rust CLI provides:
-
 ```
-agentops live
-agentops sessions
-agentops inspect
-agentops top
-agentops waste-report
+agentops ingest --hook-type <type>   # hook event ingestion from stdin
+agentops live [--raw]                # live session monitor
+agentops sessions                    # session list
+agentops inspect <session> [--raw]   # session detail
+agentops summary                     # aggregate stats
 ```
 
 ---
 
 # Phase 1 Milestone
 
-## Milestone Goal
+## Phase 1 Status: Complete
 
-A working local CLI that:
+All deliverables shipped plus extras:
 
-1. captures Claude Code hook events
-2. stores session metadata
-3. displays live session activity
-4. shows basic token usage reports
-
----
-
-## Deliverables
-
-### CLI binary
-
-Commands:
-
-```
-agentops live
-agentops sessions
-agentops inspect <session>
-```
-
-### Event ingestion
-
-AgentOps reads hook payloads and converts them into events.
-
-### Local event store
-
-Sessions and events persisted locally.
-
-### Live TUI
-
-Terminal UI showing:
-
-* active session
-* last tool call
-* recent actions
+1. Hook event ingestion (all 7 event types)
+2. Local event store (SQLite)
+3. Live session monitor (turn-based with phase detection)
+4. Session list (tabular)
+5. Session inspect (turn-based with signals)
+6. Aggregate summary with token totals (bonus)
+7. Transcript-based token reporting (bonus)
+8. Turn model with signal detection (bonus)
 
 ---
 
 ## Non-goals (Phase 1)
 
+* `agentops top` (token leaderboard)
+* `agentops waste-report` (waste heuristics)
 * organization-wide telemetry
 * dashboards
 * multi-user aggregation
