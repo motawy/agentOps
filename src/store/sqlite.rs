@@ -6,6 +6,22 @@ use std::path::{Path, PathBuf};
 use crate::models::event::{Event, EventType};
 use crate::models::session::{Session, SessionStatus};
 
+pub struct Summary {
+    pub total_sessions: i64,
+    pub running_sessions: i64,
+    pub finished_sessions: i64,
+    pub total_events: i64,
+    pub total_tool_calls: i64,
+    /// (repo_path, event_count)
+    pub top_repos: Vec<(String, i64)>,
+    /// (tool_name, usage_count)
+    pub top_tools: Vec<(String, i64)>,
+    /// (session_id, repo_path, event_count)
+    pub most_active: Vec<(String, Option<String>, i64)>,
+    /// All (session_id, transcript_path) pairs where transcript exists
+    pub transcript_paths: Vec<(String, String)>,
+}
+
 pub struct SqliteStore {
     conn: Connection,
 }
@@ -44,13 +60,18 @@ impl SqliteStore {
                 ON events(timestamp);
 
             CREATE TABLE IF NOT EXISTS sessions (
-                session_id TEXT PRIMARY KEY,
-                repo_path  TEXT,
-                started_at TEXT NOT NULL,
-                ended_at   TEXT,
-                status     TEXT NOT NULL DEFAULT 'running'
+                session_id      TEXT PRIMARY KEY,
+                repo_path       TEXT,
+                started_at      TEXT NOT NULL,
+                ended_at        TEXT,
+                status          TEXT NOT NULL DEFAULT 'running',
+                transcript_path TEXT
             );",
         )?;
+        // Migrate existing DBs that lack transcript_path
+        let _ = self.conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN transcript_path TEXT;",
+        );
         Ok(())
     }
 
@@ -78,6 +99,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
         repo_path: Option<&str>,
+        transcript_path: Option<&str>,
         event_type: &EventType,
         timestamp: &DateTime<Utc>,
     ) -> Result<()> {
@@ -85,9 +107,9 @@ impl SqliteStore {
             EventType::SessionStart => {
                 self.conn.execute(
                     "INSERT OR REPLACE INTO sessions
-                        (session_id, repo_path, started_at, status)
-                     VALUES (?1, ?2, ?3, 'running')",
-                    params![session_id, repo_path, timestamp.to_rfc3339()],
+                        (session_id, repo_path, transcript_path, started_at, status)
+                     VALUES (?1, ?2, ?3, ?4, 'running')",
+                    params![session_id, repo_path, transcript_path, timestamp.to_rfc3339()],
                 )?;
             }
             EventType::SessionEnd => {
@@ -101,11 +123,19 @@ impl SqliteStore {
                 // Ensure session row exists even if we missed SessionStart
                 self.conn.execute(
                     "INSERT OR IGNORE INTO sessions
-                        (session_id, repo_path, started_at, status)
-                     VALUES (?1, ?2, ?3, 'running')",
-                    params![session_id, repo_path, timestamp.to_rfc3339()],
+                        (session_id, repo_path, transcript_path, started_at, status)
+                     VALUES (?1, ?2, ?3, ?4, 'running')",
+                    params![session_id, repo_path, transcript_path, timestamp.to_rfc3339()],
                 )?;
             }
+        }
+        // Update transcript_path if we have it and the row exists
+        if let Some(tp) = transcript_path {
+            self.conn.execute(
+                "UPDATE sessions SET transcript_path = ?1
+                 WHERE session_id = ?2 AND transcript_path IS NULL",
+                params![tp, session_id],
+            )?;
         }
         Ok(())
     }
@@ -117,9 +147,10 @@ impl SqliteStore {
             "SELECT s.session_id, s.repo_path, s.started_at, s.ended_at, s.status,
                     (SELECT COUNT(*) FROM events e
                      WHERE e.session_id = s.session_id
-                       AND e.event_type IN ('PreToolUse', 'PostToolUse')),
+                       AND e.event_type = 'PreToolUse'),
                     (SELECT COUNT(*) FROM events e
-                     WHERE e.session_id = s.session_id)
+                     WHERE e.session_id = s.session_id),
+                    s.transcript_path
              FROM sessions s
              ORDER BY s.started_at DESC",
         )?;
@@ -136,9 +167,10 @@ impl SqliteStore {
             "SELECT s.session_id, s.repo_path, s.started_at, s.ended_at, s.status,
                     (SELECT COUNT(*) FROM events e
                      WHERE e.session_id = s.session_id
-                       AND e.event_type IN ('PreToolUse', 'PostToolUse')),
+                       AND e.event_type = 'PreToolUse'),
                     (SELECT COUNT(*) FROM events e
-                     WHERE e.session_id = s.session_id)
+                     WHERE e.session_id = s.session_id),
+                    s.transcript_path
              FROM sessions s
              WHERE s.session_id = ?1 OR s.session_id LIKE ?2
              ORDER BY s.started_at DESC",
@@ -155,9 +187,10 @@ impl SqliteStore {
             "SELECT s.session_id, s.repo_path, s.started_at, s.ended_at, s.status,
                     (SELECT COUNT(*) FROM events e
                      WHERE e.session_id = s.session_id
-                       AND e.event_type IN ('PreToolUse', 'PostToolUse')),
+                       AND e.event_type = 'PreToolUse'),
                     (SELECT COUNT(*) FROM events e
-                     WHERE e.session_id = s.session_id)
+                     WHERE e.session_id = s.session_id),
+                    s.transcript_path
              FROM sessions s
              WHERE s.status = 'running'
              ORDER BY s.started_at DESC",
@@ -178,6 +211,113 @@ impl SqliteStore {
         let rows = stmt
             .query_map(params![session_id], |row| row_to_event(row))?
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn summary(&self) -> Result<Summary> {
+        let total_sessions: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        let running_sessions: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE status = 'running'",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_events: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        let total_tool_calls: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE event_type IN ('PreToolUse', 'PostToolUse')",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT cwd, COUNT(*) as cnt FROM events
+             WHERE cwd IS NOT NULL
+             GROUP BY cwd ORDER BY cnt DESC LIMIT 5",
+        )?;
+        let top_repos = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT tool_name, COUNT(*) as cnt FROM events
+             WHERE tool_name IS NOT NULL
+             GROUP BY tool_name ORDER BY cnt DESC LIMIT 10",
+        )?;
+        let top_tools = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT s.session_id, s.repo_path,
+                    (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) as cnt
+             FROM sessions s
+             ORDER BY cnt DESC LIMIT 5",
+        )?;
+        let most_active = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, transcript_path FROM sessions
+             WHERE transcript_path IS NOT NULL",
+        )?;
+        let transcript_paths = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(Summary {
+            total_sessions,
+            running_sessions,
+            finished_sessions: total_sessions - running_sessions,
+            total_events,
+            total_tool_calls,
+            top_repos,
+            top_tools,
+            most_active,
+            transcript_paths,
+        })
+    }
+
+    pub fn count_turns(&self, session_id: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE session_id = ?1 AND event_type = 'UserPromptSubmit'",
+            params![session_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn get_recent_events_for_session(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, timestamp, event_type, tool_name, cwd, raw_payload
+             FROM events
+             WHERE session_id = ?1
+             ORDER BY timestamp DESC
+             LIMIT ?2",
+        )?;
+        let mut rows: Vec<Event> = stmt
+            .query_map(params![session_id, limit as i64], |row| row_to_event(row))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
         Ok(rows)
     }
 
@@ -210,6 +350,7 @@ fn row_to_session(row: &rusqlite::Row) -> rusqlite::Result<Session> {
             .unwrap_or(SessionStatus::Running),
         tool_call_count: row.get(5)?,
         event_count: row.get(6)?,
+        transcript_path: row.get(7)?,
     })
 }
 

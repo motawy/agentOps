@@ -11,6 +11,7 @@ pub struct Session {
     pub status: SessionStatus,
     pub tool_call_count: i64,
     pub event_count: i64,
+    pub transcript_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
