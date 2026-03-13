@@ -1,7 +1,10 @@
 mod cli;
+mod fmt;
 mod ingest;
 mod models;
 mod store;
+mod transcript;
+mod turns;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -17,7 +20,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Watch live session activity
-    Live,
+    Live {
+        /// Show raw event stream instead of turn-based view
+        #[arg(long)]
+        raw: bool,
+    },
 
     /// List recent sessions
     Sessions,
@@ -26,7 +33,13 @@ enum Commands {
     Inspect {
         /// Session ID (or prefix)
         session_id: String,
+        /// Show raw event timeline instead of turn summaries
+        #[arg(long)]
+        raw: bool,
     },
+
+    /// Show usage summary across all sessions
+    Summary,
 
     /// Ingest a hook event from stdin
     Ingest {
@@ -41,9 +54,10 @@ fn main() -> Result<()> {
     let store = store::SqliteStore::open_default()?;
 
     match cli.command {
-        Commands::Live => cli::live::run(&store),
+        Commands::Live { raw } => cli::live::run(&store, raw),
         Commands::Sessions => cli::sessions::run(&store),
-        Commands::Inspect { session_id } => cli::inspect::run(&store, &session_id),
+        Commands::Inspect { session_id, raw } => cli::inspect::run(&store, &session_id, raw),
+        Commands::Summary => cli::summary::run(&store),
         Commands::Ingest { hook_type } => ingest::hook::run(&store, &hook_type),
     }
 }
