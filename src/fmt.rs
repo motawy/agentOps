@@ -21,6 +21,14 @@ pub fn duration(secs: i64) -> String {
     }
 }
 
+pub fn cost(usd: f64) -> String {
+    if usd < 0.005 {
+        "<$0.01".to_string()
+    } else {
+        format!("${:.2}", usd)
+    }
+}
+
 pub fn ellipsize(s: &str, max: usize) -> String {
     if max < 4 || s.len() <= max {
         s.to_string()
