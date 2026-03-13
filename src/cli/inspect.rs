@@ -7,6 +7,8 @@ use crate::store::SqliteStore;
 use crate::transcript;
 use crate::turns;
 
+const IDLE_GAP_THRESHOLD_SECS: i64 = 600; // 10 minutes
+
 pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
     let matches = store.find_sessions(session_id)?;
 
@@ -44,11 +46,18 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
     let pricing_config = pricing::load().ok();
     let mut analysis: Option<transcript::TranscriptAnalysis> = None;
     let mut session_model: Option<String> = None;
+    let mut session_total_tokens: u64 = 0;
+    let mut session_cache_read: u64 = 0;
+    let session_output: u64;
+    let mut session_est_cost: f64 = 0.0;
 
     if let Some(ref tp) = session.transcript_path {
         if let Ok(a) = transcript::analyze(Path::new(tp)) {
             let usage = &a.total;
             session_model = usage.model.clone();
+            session_total_tokens = usage.total_tokens();
+            session_cache_read = usage.cache_read_input_tokens;
+            session_output = usage.output_tokens;
 
             if let Some(ref m) = usage.model {
                 println!("Model:   {m}");
@@ -57,16 +66,39 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
             println!();
             println!(
                 "Tokens:  {} total ({} in, {} out, {} cache write, {} cache read)",
-                fmt::tokens(usage.total_tokens()),
+                fmt::tokens(session_total_tokens),
                 fmt::tokens(usage.input_tokens),
                 fmt::tokens(usage.output_tokens),
                 fmt::tokens(usage.cache_creation_input_tokens),
                 fmt::tokens(usage.cache_read_input_tokens),
             );
 
+            // Cache profile insight
+            if session_total_tokens > 0 {
+                let cache_read_pct =
+                    (session_cache_read as f64 / session_total_tokens as f64 * 100.0) as u64;
+                if cache_read_pct >= 80 {
+                    println!(
+                        "         Cache read was {cache_read_pct}% of total — high context reuse"
+                    );
+                }
+                if session_total_tokens > 10_000 && session_output * 20 < session_total_tokens {
+                    let output_pct_f =
+                        session_output as f64 / session_total_tokens as f64 * 100.0;
+                    let pct_str = if output_pct_f < 1.0 {
+                        "<1%".to_string()
+                    } else {
+                        format!("{:.0}%", output_pct_f)
+                    };
+                    println!(
+                        "         Output was {pct_str} of tokens — most cost was context loading"
+                    );
+                }
+            }
+
             if let Some(ref config) = pricing_config {
                 if let Some(profile) = config.profile_for(session_model.as_deref()) {
-                    let est = profile.estimate(
+                    session_est_cost = profile.estimate(
                         usage.input_tokens,
                         usage.output_tokens,
                         usage.cache_creation_input_tokens,
@@ -74,7 +106,7 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
                     );
                     println!(
                         "Est. cost: {} ({} pricing)",
-                        fmt::cost(est),
+                        fmt::cost(session_est_cost),
                         profile.name,
                     );
                 }
@@ -136,10 +168,6 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
     }
 
     // -- per-turn token attribution --
-    // Map transcript turn groups to hook-derived turns by ordinal position.
-    // When the transcript has more turns than hooks (common when hooks were
-    // wired mid-session or compaction created extra boundaries), skip the
-    // earliest transcript turns — they predate hook capture.
     let per_turn = analysis.as_ref().map(|a| &a.per_turn);
     let offset = per_turn
         .map(|pts| pts.len().saturating_sub(turn_list.len()))
@@ -172,10 +200,25 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
         .and_then(|c| c.profile_for(session_model.as_deref()));
 
     // -- turn summaries --
+    let mut idle_gaps: Vec<(usize, i64)> = Vec::new(); // (turn_number, gap_secs)
+    let mut max_turn_cost: (usize, f64) = (0, 0.0); // (turn_number, cost)
+
     if !turn_list.is_empty() {
         println!();
         println!("Turns:");
         for (i, turn) in turn_list.iter().enumerate() {
+            // Idle gap detection
+            if i > 0 {
+                let prev_end = turn_list[i - 1]
+                    .ended_at
+                    .unwrap_or(turn_list[i - 1].started_at);
+                let gap_secs = (turn.started_at - prev_end).num_seconds();
+                if gap_secs >= IDLE_GAP_THRESHOLD_SECS {
+                    println!("  --- idle {} ---", fmt::duration(gap_secs));
+                    idle_gaps.push((turn.number, gap_secs));
+                }
+            }
+
             let time = turn.started_at.format("%H:%M:%S");
             let dur = turn
                 .duration_secs()
@@ -183,27 +226,36 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
                 .unwrap_or_else(|| "...".to_string());
 
             // Token/cost info for this turn
+            let turn_total = turn_token_totals[i];
+            let mut turn_cost: f64 = 0.0;
             let token_str = if let Some(tu) = turn_tokens[i] {
-                let total = tu.total_tokens();
-                let cost_str = if let Some(p) = profile {
-                    let est = p.estimate(
-                        tu.input_tokens,
-                        tu.output_tokens,
-                        tu.cache_creation_input_tokens,
-                        tu.cache_read_input_tokens,
-                    );
-                    format!("  ~{}", fmt::cost(est))
+                if turn_total == 0 {
+                    // Mapped but zero — likely attribution gap
+                    "  (unmapped)".to_string()
                 } else {
-                    String::new()
-                };
-                format!("  ~{}{}", fmt::tokens(total), cost_str)
+                    let cost_str = if let Some(p) = profile {
+                        turn_cost = p.estimate(
+                            tu.input_tokens,
+                            tu.output_tokens,
+                            tu.cache_creation_input_tokens,
+                            tu.cache_read_input_tokens,
+                        );
+                        format!("  ~{}", fmt::cost(turn_cost))
+                    } else {
+                        String::new()
+                    };
+                    format!("  ~{}{}", fmt::tokens(turn_total), cost_str)
+                }
             } else {
                 String::new()
             };
 
+            if turn_cost > max_turn_cost.1 {
+                max_turn_cost = (turn.number, turn_cost);
+            }
+
             // Signals (including expensive turn)
             let mut signal_parts: Vec<String> = turn.signal_labels();
-            let turn_total = turn_token_totals[i];
             if mean_tokens > 0 && turn_total > mean_tokens * 3 && turn_total > 100_000 {
                 signal_parts.push("expensive turn".to_string());
             }
@@ -272,6 +324,86 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
             for label in labels {
                 println!("  Turn #{num}: {label}");
             }
+        }
+    }
+
+    // -- takeaways --
+    let mut takeaways: Vec<String> = Vec::new();
+
+    // Cost concentration
+    if session_est_cost > 0.0 && max_turn_cost.1 > 0.0 {
+        let pct = (max_turn_cost.1 / session_est_cost * 100.0) as u64;
+        if pct >= 40 {
+            takeaways.push(format!(
+                "Turn #{} dominated session cost ({pct}%, {})",
+                max_turn_cost.0,
+                fmt::cost(max_turn_cost.1),
+            ));
+        }
+    }
+
+    // Idle gaps
+    if !idle_gaps.is_empty() {
+        let total_idle: i64 = idle_gaps.iter().map(|(_, s)| *s).sum();
+        takeaways.push(format!(
+            "Session had {} idle gap{} ({} total) — likely resumed",
+            idle_gaps.len(),
+            if idle_gaps.len() == 1 { "" } else { "s" },
+            fmt::duration(total_idle),
+        ));
+    }
+
+    // Cache-read dominated
+    if session_total_tokens > 0 {
+        let cache_read_pct =
+            (session_cache_read as f64 / session_total_tokens as f64 * 100.0) as u64;
+        if cache_read_pct >= 80 {
+            takeaways.push(format!(
+                "Cache read was {cache_read_pct}% of tokens — cost was mostly context reuse, not new generation"
+            ));
+        }
+    }
+
+    // Bash-heavy session
+    let total_bash: usize = tool_totals
+        .iter()
+        .filter(|(n, _)| n == "Bash")
+        .map(|(_, c)| *c)
+        .sum();
+    let total_tools: usize = tool_totals.iter().map(|(_, c)| *c).sum();
+    if total_bash > 0 && total_tools > 0 && total_bash * 2 > total_tools {
+        takeaways.push("Session was bash-heavy".to_string());
+    }
+
+    // Repeated command loops
+    let has_repeated = turn_list
+        .iter()
+        .any(|t| t.signals.iter().any(|s| matches!(s, turns::Signal::RepeatedBash(_, _))));
+    if has_repeated {
+        takeaways.push("Repeated command loops detected".to_string());
+    }
+
+    // Read-only turns
+    let read_only_count = turn_list
+        .iter()
+        .filter(|t| {
+            t.signals
+                .iter()
+                .any(|s| matches!(s, turns::Signal::ReadHeavyNoEdits(_)))
+        })
+        .count();
+    if read_only_count > 0 {
+        takeaways.push(format!(
+            "{read_only_count} read-only turn{} (exploration without edits)",
+            if read_only_count == 1 { "" } else { "s" },
+        ));
+    }
+
+    if !takeaways.is_empty() {
+        println!();
+        println!("Takeaways:");
+        for t in &takeaways {
+            println!("  - {t}");
         }
     }
 
