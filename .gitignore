@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+
+# Cargo lock is checked in for binaries
+# (uncomment if this were a library)
+# Cargo.lock
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# macOS
+.DS_Store
+
+# Local agentops data (runtime, not source)
+*.db
+hook-debug.log
