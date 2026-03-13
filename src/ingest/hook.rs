@@ -16,6 +16,8 @@ struct HookPayload {
     tool_name: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    transcript_path: Option<String>,
 }
 
 /// Reads a single hook event from stdin, stores it, and exits.
@@ -63,6 +65,7 @@ pub fn run(store: &SqliteStore, hook_type: &str) -> Result<()> {
     store.upsert_session(
         &session_id,
         payload.cwd.as_deref(),
+        payload.transcript_path.as_deref(),
         &event_type,
         &now,
     )?;
