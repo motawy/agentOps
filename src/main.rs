@@ -2,6 +2,7 @@ mod cli;
 mod fmt;
 mod ingest;
 mod models;
+mod pricing;
 mod store;
 mod transcript;
 mod turns;
