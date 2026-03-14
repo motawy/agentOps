@@ -1,3 +1,3 @@
 pub mod sqlite;
 
-pub use sqlite::{SqliteStore, Summary};
+pub use sqlite::SqliteStore;

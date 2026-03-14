@@ -27,12 +27,10 @@ struct HookPayload {
 ///
 /// The hook payload (JSON) is read from stdin.
 pub fn run(store: &SqliteStore, hook_type: &str) -> Result<()> {
-    let event_type: EventType = hook_type
-        .parse()
-        .map_err(|e: String| anyhow::anyhow!(e))?;
+    let event_type: EventType = hook_type.parse().map_err(|e: String| anyhow::anyhow!(e))?;
 
-    let raw: serde_json::Value =
-        serde_json::from_reader(std::io::stdin().lock()).context("failed to read JSON from stdin")?;
+    let raw: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())
+        .context("failed to read JSON from stdin")?;
 
     // Dump raw payload to debug log so we can validate hook shape assumptions
     log_raw_payload(hook_type, &raw);
@@ -82,12 +80,7 @@ fn log_raw_payload(hook_type: &str, raw: &serde_json::Value) {
     };
     let log_path = PathBuf::from(home).join(".agentops").join("hook-debug.log");
     let _ = std::fs::create_dir_all(log_path.parent().unwrap());
-    let line = format!(
-        "[{}] {}: {}\n",
-        Utc::now().to_rfc3339(),
-        hook_type,
-        raw,
-    );
+    let line = format!("[{}] {}: {}\n", Utc::now().to_rfc3339(), hook_type, raw,);
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

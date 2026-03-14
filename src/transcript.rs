@@ -153,9 +153,9 @@ fn is_user_prompt(entry: &TranscriptEntry) -> bool {
     };
     if let Some(ref content) = message.content {
         if let Some(arr) = content.as_array() {
-            return arr.iter().any(|block| {
-                block.get("type").and_then(|t| t.as_str()) == Some("text")
-            });
+            return arr
+                .iter()
+                .any(|block| block.get("type").and_then(|t| t.as_str()) == Some("text"));
         }
     }
     // No content or not an array — treat as boundary to be safe

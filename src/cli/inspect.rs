@@ -80,8 +80,7 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool, json: bool) -> Resu
     let events = store.get_events_for_session(&session.session_id)?;
 
     let tool_totals: Vec<(String, usize)> = {
-        let mut counts: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for e in &events {
             if e.event_type == crate::models::event::EventType::PreToolUse {
                 if let Some(ref name) = e.tool_name {
@@ -228,21 +227,16 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool, json: bool) -> Resu
             let cache_read_pct =
                 (session_cache_read as f64 / session_total_tokens as f64 * 100.0) as u64;
             if cache_read_pct >= 80 {
-                println!(
-                    "         Cache read was {cache_read_pct}% of total — high context reuse"
-                );
+                println!("         Cache read was {cache_read_pct}% of total — high context reuse");
             }
             if session_total_tokens > 10_000 && session_output * 20 < session_total_tokens {
-                let output_pct_f =
-                    session_output as f64 / session_total_tokens as f64 * 100.0;
+                let output_pct_f = session_output as f64 / session_total_tokens as f64 * 100.0;
                 let pct_str = if output_pct_f < 1.0 {
                     "<1%".to_string()
                 } else {
                     format!("{:.0}%", output_pct_f)
                 };
-                println!(
-                    "         Output was {pct_str} of tokens — most cost was context loading"
-                );
+                println!("         Output was {pct_str} of tokens — most cost was context loading");
             }
         }
 
@@ -356,22 +350,22 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool, json: bool) -> Resu
 
             println!(
                 "  #{:<3} {}  {:>6}  {}{}{}",
-                turn.number, time, dur, turn.tool_summary(), token_str, signals,
+                turn.number,
+                time,
+                dur,
+                turn.tool_summary(),
+                token_str,
+                signals,
             );
 
             // Show bash commands for interesting turns (capped at 3)
-            if !turn.bash_commands.is_empty()
-                && turn.tools.get("Bash").copied().unwrap_or(0) >= 2
-            {
+            if !turn.bash_commands.is_empty() && turn.tools.get("Bash").copied().unwrap_or(0) >= 2 {
                 let show = turn.bash_commands.len().min(3);
                 for cmd in &turn.bash_commands[..show] {
                     println!("             $ {cmd}");
                 }
                 if turn.bash_commands.len() > 3 {
-                    println!(
-                        "             ... and {} more",
-                        turn.bash_commands.len() - 3
-                    );
+                    println!("             ... and {} more", turn.bash_commands.len() - 3);
                 }
             }
         }
@@ -465,9 +459,11 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool, json: bool) -> Resu
     }
 
     // Repeated command loops
-    let has_repeated = turn_list
-        .iter()
-        .any(|t| t.signals.iter().any(|s| matches!(s, turns::Signal::RepeatedBash(_, _))));
+    let has_repeated = turn_list.iter().any(|t| {
+        t.signals
+            .iter()
+            .any(|s| matches!(s, turns::Signal::RepeatedBash(_, _)))
+    });
     if has_repeated {
         takeaways.push("Repeated command loops detected".to_string());
     }

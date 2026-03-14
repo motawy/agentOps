@@ -93,7 +93,11 @@ fn render_session_block(store: &SqliteStore, session: &Session) -> Result<()> {
                 println!(
                     "  {BOLD}│{RESET}  {DIM}Tokens: {} total  ({} in, {} out){cache_note}{RESET}",
                     fmt::tokens(total),
-                    fmt::tokens(usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens),
+                    fmt::tokens(
+                        usage.input_tokens
+                            + usage.cache_creation_input_tokens
+                            + usage.cache_read_input_tokens
+                    ),
                     fmt::tokens(usage.output_tokens),
                 );
             }

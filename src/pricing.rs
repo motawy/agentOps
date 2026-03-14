@@ -97,9 +97,7 @@ fn default_config() -> PricingConfig {
 
 fn config_path() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME environment variable not set")?;
-    Ok(PathBuf::from(home)
-        .join(".agentops")
-        .join("pricing.json"))
+    Ok(PathBuf::from(home).join(".agentops").join("pricing.json"))
 }
 
 /// Load pricing config. Creates default file if missing.

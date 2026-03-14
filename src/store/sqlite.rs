@@ -69,9 +69,9 @@ impl SqliteStore {
             );",
         )?;
         // Migrate existing DBs that lack transcript_path
-        let _ = self.conn.execute_batch(
-            "ALTER TABLE sessions ADD COLUMN transcript_path TEXT;",
-        );
+        let _ = self
+            .conn
+            .execute_batch("ALTER TABLE sessions ADD COLUMN transcript_path TEXT;");
         Ok(())
     }
 
@@ -109,7 +109,12 @@ impl SqliteStore {
                     "INSERT OR REPLACE INTO sessions
                         (session_id, repo_path, transcript_path, started_at, status)
                      VALUES (?1, ?2, ?3, ?4, 'running')",
-                    params![session_id, repo_path, transcript_path, timestamp.to_rfc3339()],
+                    params![
+                        session_id,
+                        repo_path,
+                        transcript_path,
+                        timestamp.to_rfc3339()
+                    ],
                 )?;
             }
             EventType::SessionEnd => {
@@ -125,7 +130,12 @@ impl SqliteStore {
                     "INSERT OR IGNORE INTO sessions
                         (session_id, repo_path, transcript_path, started_at, status)
                      VALUES (?1, ?2, ?3, ?4, 'running')",
-                    params![session_id, repo_path, transcript_path, timestamp.to_rfc3339()],
+                    params![
+                        session_id,
+                        repo_path,
+                        transcript_path,
+                        timestamp.to_rfc3339()
+                    ],
                 )?;
             }
         }
@@ -371,10 +381,7 @@ fn row_to_event(row: &rusqlite::Row) -> rusqlite::Result<Event> {
         id: row.get(0)?,
         session_id: row.get(1)?,
         timestamp: parse_dt(&row.get::<_, String>(2)?),
-        event_type: row
-            .get::<_, String>(3)?
-            .parse()
-            .unwrap_or(EventType::Stop),
+        event_type: row.get::<_, String>(3)?.parse().unwrap_or(EventType::Stop),
         tool_name: row.get(4)?,
         cwd: row.get(5)?,
         raw_payload: row
