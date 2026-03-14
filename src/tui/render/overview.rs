@@ -166,14 +166,13 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(palette::SECONDARY_TEXT),
         ),
         Span::styled(
-            format!("{:<28}", "    FLAGS"),
+            "    FLAGS",
             Style::default().fg(palette::SECONDARY_TEXT),
         ),
     ]);
 
     // Reserve lines for: header, blank, col_header, footer indicator = 4
     let available_rows = area.height.saturating_sub(4) as usize;
-    let max_tokens = state.max_visible_tokens();
     let visible = state.visible_sessions();
     let total = visible.len();
 
@@ -192,7 +191,7 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
         .map(|(row, idx)| {
             let rank = start + row + 1;
             let session = &state.report.sessions[*idx];
-            hotspot_row(session, rank, max_tokens, area.width)
+            hotspot_row(session, rank)
         })
         .collect();
 
@@ -244,12 +243,7 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
     );
 }
 
-fn hotspot_row(
-    session: &SessionAnalysis,
-    rank: usize,
-    max_tokens: u64,
-    terminal_width: u16,
-) -> ListItem<'static> {
+fn hotspot_row(session: &SessionAnalysis, rank: usize) -> ListItem<'static> {
     let cost = if session.est_cost > 0.0 {
         fmt::cost(session.est_cost)
     } else {
@@ -269,15 +263,6 @@ fn hotspot_row(
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(palette::DIM)
-    };
-
-    // Fixed columns: rank(6) + session(14) + cost(12) + tokens(12) + cache(10) + gap(4) = 58
-    // Flags ~25 max, gap(4), then bar gets the rest
-    let bar_width = terminal_width.saturating_sub(90).clamp(15, 50) as usize;
-    let bar_color = if rank <= 3 {
-        palette::WARNING
-    } else {
-        palette::ACCENT
     };
 
     let mut spans = vec![
@@ -300,19 +285,7 @@ fn hotspot_row(
         ),
         Span::raw("    "),
     ];
-    // Fixed-width flags column so meter bars align across rows
-    let flags = flag_badges(session.flags);
-    let flags_char_width: usize = flags.iter().map(|s| s.content.len()).sum();
-    const FLAGS_COL_WIDTH: usize = 28;
-    spans.extend(flags);
-    let pad = FLAGS_COL_WIDTH.saturating_sub(flags_char_width);
-    if pad > 0 {
-        spans.push(Span::raw(" ".repeat(pad)));
-    }
-    spans.push(Span::styled(
-        meter(session.total_tokens, max_tokens, bar_width),
-        Style::default().fg(bar_color),
-    ));
+    spans.extend(flag_badges(session.flags));
 
     ListItem::new(Line::from(spans))
 }

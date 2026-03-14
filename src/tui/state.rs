@@ -284,15 +284,6 @@ impl AppState {
         })
     }
 
-    pub(crate) fn max_visible_tokens(&self) -> u64 {
-        self.visible_sessions
-            .iter()
-            .filter_map(|idx| self.report.sessions.get(*idx))
-            .map(|s| s.total_tokens)
-            .max()
-            .unwrap_or(0)
-    }
-
     fn refresh_sessions(&mut self) {
         self.visible_sessions = self
             .report
