@@ -1,6 +1,7 @@
 use crate::analysis::recommendations::Recommendation;
 use crate::cli::summary::{SessionAnalysis, SessionFlags, SummaryReport};
 
+// TODO: remove after mod.rs migration (Task 5)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActivePane {
     Hotspots,
@@ -9,6 +10,28 @@ pub(crate) enum ActivePane {
 
 impl ActivePane {
     pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Hotspots => Self::Recommendations,
+            Self::Recommendations => Self::Hotspots,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Overview,
+    SessionDetail(usize),        // session_selection index at time of entry
+    RecommendationDetail(usize), // recommendation_selection index at time of entry
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveSection {
+    Hotspots,
+    Recommendations,
+}
+
+impl ActiveSection {
+    pub(crate) fn toggle(self) -> Self {
         match self {
             Self::Hotspots => Self::Recommendations,
             Self::Recommendations => Self::Hotspots,
@@ -84,7 +107,13 @@ impl SessionSort {
 
 pub(crate) struct AppState {
     pub(crate) report: SummaryReport,
+    // TODO: remove after mod.rs/render.rs migration (Task 5)
     pub(crate) active_pane: ActivePane,
+    // New state model fields
+    pub(crate) view: View,
+    pub(crate) active_section: ActiveSection,
+    pub(crate) turn_scroll_offset: usize,
+    pub(crate) rec_scroll_offset: usize,
     pub(crate) filter: SessionFilter,
     pub(crate) sort: SessionSort,
     pub(crate) session_selection: usize,
@@ -97,6 +126,10 @@ impl AppState {
         let mut state = Self {
             report,
             active_pane: ActivePane::Hotspots,
+            view: View::Overview,
+            active_section: ActiveSection::Hotspots,
+            turn_scroll_offset: 0,
+            rec_scroll_offset: 0,
             filter: SessionFilter::All,
             sort: SessionSort::TotalTokens,
             session_selection: 0,
@@ -107,8 +140,14 @@ impl AppState {
         state
     }
 
+    // TODO: remove after mod.rs migration (Task 5)
     pub(crate) fn next_pane(&mut self) {
         self.active_pane = self.active_pane.next();
+        self.toggle_section();
+    }
+
+    pub(crate) fn toggle_section(&mut self) {
+        self.active_section = self.active_section.toggle();
     }
 
     pub(crate) fn cycle_filter(&mut self) {
@@ -122,14 +161,14 @@ impl AppState {
     }
 
     pub(crate) fn next(&mut self) {
-        match self.active_pane {
-            ActivePane::Recommendations => {
+        match self.active_section {
+            ActiveSection::Recommendations => {
                 if !self.report.recommendations.is_empty() {
                     self.recommendation_selection = (self.recommendation_selection + 1)
                         .min(self.report.recommendations.len() - 1);
                 }
             }
-            ActivePane::Hotspots => {
+            ActiveSection::Hotspots => {
                 if !self.visible_sessions.is_empty() {
                     self.session_selection =
                         (self.session_selection + 1).min(self.visible_sessions.len() - 1);
@@ -139,14 +178,35 @@ impl AppState {
     }
 
     pub(crate) fn previous(&mut self) {
-        match self.active_pane {
-            ActivePane::Recommendations => {
+        match self.active_section {
+            ActiveSection::Recommendations => {
                 self.recommendation_selection = self.recommendation_selection.saturating_sub(1);
             }
-            ActivePane::Hotspots => {
+            ActiveSection::Hotspots => {
                 self.session_selection = self.session_selection.saturating_sub(1);
             }
         }
+    }
+
+    pub(crate) fn enter_detail(&mut self) {
+        match self.active_section {
+            ActiveSection::Hotspots => {
+                if self.selected_session().is_some() {
+                    self.turn_scroll_offset = 0;
+                    self.view = View::SessionDetail(self.session_selection);
+                }
+            }
+            ActiveSection::Recommendations => {
+                if self.selected_recommendation().is_some() {
+                    self.rec_scroll_offset = 0;
+                    self.view = View::RecommendationDetail(self.recommendation_selection);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn exit_detail(&mut self) {
+        self.view = View::Overview;
     }
 
     pub(crate) fn visible_sessions(&self) -> &[usize] {
@@ -162,6 +222,79 @@ impl AppState {
         self.report
             .recommendations
             .get(self.recommendation_selection)
+    }
+
+    pub(crate) fn selected_session_at(
+        &self,
+        selection_idx: usize,
+    ) -> Option<&crate::cli::summary::SessionAnalysis> {
+        let idx = *self.visible_sessions.get(selection_idx)?;
+        self.report.sessions.get(idx)
+    }
+
+    pub(crate) fn session_turns(
+        &self,
+        session_idx: usize,
+    ) -> Vec<&crate::cli::summary::TurnAnalysis> {
+        let Some(real_idx) = self.visible_sessions.get(session_idx) else {
+            return Vec::new();
+        };
+        let Some(session) = self.report.sessions.get(*real_idx) else {
+            return Vec::new();
+        };
+        let mut turns: Vec<_> = self
+            .report
+            .turns
+            .iter()
+            .filter(|t| t.session_id == session.session_id)
+            .collect();
+        turns.sort_by_key(|t| t.turn_number);
+        turns
+    }
+
+    pub(crate) fn contributing_sessions(
+        &self,
+        rec_idx: usize,
+    ) -> Vec<&crate::cli::summary::SessionAnalysis> {
+        use crate::analysis::recommendations::RecommendationKind;
+        let Some(rec) = self.report.recommendations.get(rec_idx) else {
+            return Vec::new();
+        };
+        let mut sessions: Vec<_> = self
+            .report
+            .sessions
+            .iter()
+            .filter(|s| match rec.kind {
+                RecommendationKind::SessionCompaction => s.flags.context_heavy,
+                RecommendationKind::ExplorationControl => s.flags.read_heavy,
+                RecommendationKind::CommandLoopControl => s.flags.repeated_loop,
+            })
+            .collect();
+        sessions.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+        sessions
+    }
+
+    pub(crate) fn related_recommendation(
+        &self,
+        session_idx: usize,
+    ) -> Option<&crate::analysis::recommendations::Recommendation> {
+        use crate::analysis::recommendations::RecommendationKind;
+        let real_idx = *self.visible_sessions.get(session_idx)?;
+        let session = self.report.sessions.get(real_idx)?;
+        self.report.recommendations.iter().find(|rec| match rec.kind {
+            RecommendationKind::SessionCompaction => session.flags.context_heavy,
+            RecommendationKind::ExplorationControl => session.flags.read_heavy,
+            RecommendationKind::CommandLoopControl => session.flags.repeated_loop,
+        })
+    }
+
+    pub(crate) fn max_visible_tokens(&self) -> u64 {
+        self.visible_sessions
+            .iter()
+            .filter_map(|idx| self.report.sessions.get(*idx))
+            .map(|s| s.total_tokens)
+            .max()
+            .unwrap_or(0)
     }
 
     fn refresh_sessions(&mut self) {
