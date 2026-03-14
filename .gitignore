@@ -21,3 +21,6 @@ hook-debug.log
 
 # Superpowers brainstorm mockups
 .superpowers/
+
+# Git worktrees
+.worktrees/
