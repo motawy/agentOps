@@ -4,7 +4,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::analysis::recommendations::{self, NotableTurn, PatternData, Recommendation};
+use crate::analysis::recommendations::{self, NotableTurn, PatternData, Priority, Recommendation};
 use crate::fmt;
 use crate::pricing;
 use crate::store::SqliteStore;
@@ -14,14 +14,111 @@ use crate::turns;
 const IDLE_GAP_THRESHOLD_SECS: i64 = 600; // 10 minutes
 
 /// Per-session analysis used by the summary view.
-struct SessionAnalysis {
-    session_id: String,
-    repo: Option<String>,
-    total_tokens: u64,
-    est_cost: f64,
-    cache_read_pct: u64,
+pub(crate) struct SessionAnalysis {
+    pub(crate) session_id: String,
+    pub(crate) repo: Option<String>,
+    pub(crate) total_tokens: u64,
+    pub(crate) est_cost: f64,
+    pub(crate) cache_read_pct: u64,
+    pub(crate) flags: SessionFlags,
+    pub(crate) top_tools: Vec<SessionToolUsage>,
     /// (turn_number, tokens, signals, tool_summary)
-    biggest_turn: Option<(usize, u64, Vec<String>, String)>,
+    pub(crate) biggest_turn: Option<(usize, u64, Vec<String>, String)>,
+}
+
+pub(crate) struct SessionToolUsage {
+    pub(crate) name: String,
+    pub(crate) count: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SessionFlags {
+    pub(crate) context_heavy: bool,
+    pub(crate) read_heavy: bool,
+    pub(crate) bash_heavy: bool,
+    pub(crate) repeated_loop: bool,
+    pub(crate) expensive: bool,
+}
+
+pub(crate) struct TurnAnalysis {
+    pub(crate) session_id: String,
+    pub(crate) turn_number: usize,
+    pub(crate) tokens: u64,
+    pub(crate) signals: Vec<String>,
+    pub(crate) tool_summary: String,
+    pub(crate) cache_read_pct: u64,
+    pub(crate) read_count: usize,
+    pub(crate) edit_count: usize,
+    pub(crate) repeated_commands: Vec<(String, usize)>,
+    pub(crate) is_expensive: bool,
+    pub(crate) is_read_heavy: bool,
+    pub(crate) is_context_heavy: bool,
+    pub(crate) is_repeated_loop: bool,
+}
+
+pub(crate) struct ConcentrationMetrics {
+    pub(crate) top_3_sessions_pct: u64,
+    pub(crate) top_5_turns_pct: u64,
+    pub(crate) median_session_tokens: u64,
+    pub(crate) max_session_tokens: u64,
+    pub(crate) median_turn_tokens: u64,
+    pub(crate) max_turn_tokens: u64,
+    pub(crate) top_3_sessions_cost_pct: Option<u64>,
+}
+
+pub(crate) struct CostDriver {
+    pub(crate) title: String,
+    pub(crate) why: String,
+    pub(crate) evidence: String,
+    pub(crate) score: u64,
+}
+
+pub(crate) struct HeadlineMetrics {
+    pub(crate) total_sessions: i64,
+    pub(crate) running_sessions: i64,
+    pub(crate) finished_sessions: i64,
+    pub(crate) total_events: i64,
+    pub(crate) total_tool_calls: i64,
+    pub(crate) total_input: u64,
+    pub(crate) total_output: u64,
+    pub(crate) total_cache_create: u64,
+    pub(crate) total_cache_read: u64,
+    pub(crate) grand_total: u64,
+    pub(crate) sessions_with_tokens: u64,
+    pub(crate) total_est_cost: f64,
+}
+
+pub(crate) struct ToolUsage {
+    pub(crate) name: String,
+    pub(crate) count: i64,
+}
+
+pub(crate) struct RepoUsage {
+    pub(crate) path: String,
+    pub(crate) event_count: i64,
+    pub(crate) tokens: u64,
+}
+
+pub(crate) struct SummaryReport {
+    pub(crate) since: Option<DateTime<Utc>>,
+    pub(crate) headline: HeadlineMetrics,
+    pub(crate) top_tools: Vec<ToolUsage>,
+    pub(crate) top_repos: Vec<RepoUsage>,
+    pub(crate) sessions: Vec<SessionAnalysis>,
+    pub(crate) turns: Vec<TurnAnalysis>,
+    pub(crate) key_findings: Vec<String>,
+    pub(crate) concentration: ConcentrationMetrics,
+    pub(crate) observed_patterns: Vec<String>,
+    pub(crate) cost_drivers: Vec<CostDriver>,
+    pub(crate) recommendations: Vec<Recommendation>,
+    pub(crate) pricing_enabled: bool,
+}
+
+struct CompactRecommendation {
+    priority: Priority,
+    title: String,
+    why: String,
+    action: String,
 }
 
 /// Cross-session aggregate pattern counts.
@@ -40,6 +137,9 @@ struct PatternCounts {
     expensive_edit_heavy: u64,    // expensive + edit-heavy
     expensive_context_heavy: u64, // expensive + ≥85% cache read
     read_heavy_turns: u64,        // all read-heavy turns
+    context_heavy_session_tokens: u64,
+    read_heavy_turn_tokens: u64,
+    repeated_loop_turn_tokens: u64,
 
     /// command → count across sessions (only commands repeated ≥3x in a turn)
     repeated_commands: HashMap<String, u64>,
@@ -54,8 +154,37 @@ pub fn run(
     explain: bool,
     emit_claude_md: bool,
 ) -> Result<()> {
-    let s = store.summary(since)?;
+    let report = build_report(store, since)?;
 
+    if emit_claude_md {
+        render_emit_claude_md(&report.recommendations);
+        return Ok(());
+    }
+
+    if json {
+        return render_json(&report);
+    }
+
+    if explain {
+        let ai_notes = fetch_ai_notes(&report);
+        render_detailed_report(&report, &ai_notes);
+    } else {
+        render_compact_report(&report);
+    }
+
+    if report.pricing_enabled && report.headline.total_est_cost > 0.0 {
+        println!();
+        println!("Costs estimated from ~/.agentops/pricing.json. Not official billing.");
+    }
+
+    Ok(())
+}
+
+pub(crate) fn build_report(
+    store: &SqliteStore,
+    since: Option<DateTime<Utc>>,
+) -> Result<SummaryReport> {
+    let s = store.summary(since)?;
     let pricing_config = pricing::load().ok();
 
     // -- per-session analysis --
@@ -66,8 +195,7 @@ pub fn run(
     let mut sessions_with_tokens: u64 = 0;
     let mut total_est_cost: f64 = 0.0;
     let mut analyses: Vec<SessionAnalysis> = Vec::new();
-    // (session_id, turn_number, tokens, signals, tool_summary)
-    let mut all_turns: Vec<(String, usize, u64, Vec<String>, String)> = Vec::new();
+    let mut all_turns: Vec<TurnAnalysis> = Vec::new();
     let mut repo_tokens: HashMap<String, u64> = HashMap::new();
     let mut patterns = PatternCounts::default();
     let mut notable_turns: Vec<NotableTurn> = Vec::new();
@@ -122,6 +250,7 @@ pub fn run(
 
             if cache_read_pct >= 80 {
                 patterns.context_heavy_sessions += 1;
+                patterns.context_heavy_session_tokens += total;
             }
 
             // Per-turn analysis: pair transcript turns with hook turns
@@ -138,9 +267,12 @@ pub fn run(
 
             let mut session_has_idle_gap = false;
             let mut session_has_repeats = false;
+            let mut session_has_read_heavy = false;
+            let mut session_has_expensive = false;
             let mut session_total_bash: usize = 0;
             let mut session_total_tools: usize = 0;
             let mut biggest_turn: Option<(usize, u64, Vec<String>, String)> = None;
+            let tool_totals = session_tool_totals(&events);
 
             for (i, turn) in turn_list.iter().enumerate() {
                 let turn_tokens = per_turn
@@ -172,7 +304,10 @@ pub fn run(
                         session_has_repeats = true;
                         // Normalize command for cross-session counting
                         let normalized = normalize_command(cmd);
-                        *patterns.repeated_commands.entry(normalized.clone()).or_default() += 1;
+                        *patterns
+                            .repeated_commands
+                            .entry(normalized.clone())
+                            .or_default() += 1;
                         turn_repeated_commands.push((normalized, *count));
                     }
                 }
@@ -184,8 +319,9 @@ pub fn run(
                 patterns.total_turns_analyzed += 1;
 
                 let mut signals = turn.signal_labels();
-                let is_expensive =
-                    mean_tokens_per_turn > 0 && turn_tokens > mean_tokens_per_turn * 3 && turn_tokens > 100_000;
+                let is_expensive = mean_tokens_per_turn > 0
+                    && turn_tokens > mean_tokens_per_turn * 3
+                    && turn_tokens > 100_000;
                 if is_expensive {
                     signals.push("expensive turn".to_string());
                 }
@@ -210,11 +346,9 @@ pub fn run(
                 // Classify expensive turns by behavior
                 if is_expensive {
                     patterns.expensive_turns += 1;
-                    let has_signal = |prefix: &str| {
-                        turn.signal_labels()
-                            .iter()
-                            .any(|l| l.starts_with(prefix))
-                    };
+                    session_has_expensive = true;
+                    let has_signal =
+                        |prefix: &str| turn.signal_labels().iter().any(|l| l.starts_with(prefix));
                     if has_signal("bash-heavy") {
                         patterns.expensive_bash_heavy += 1;
                     }
@@ -231,24 +365,39 @@ pub fn run(
 
                 let turn_read = turn.tools.get("Read").copied().unwrap_or(0);
                 let turn_edit = turn.tools.get("Edit").copied().unwrap_or(0);
-
-                if turn
+                let is_read_heavy = turn
                     .signals
                     .iter()
-                    .any(|s| matches!(s, turns::Signal::ReadHeavyNoEdits(_)))
-                {
+                    .any(|s| matches!(s, turns::Signal::ReadHeavyNoEdits(_)));
+                let is_repeated_loop = !turn_repeated_commands.is_empty();
+
+                if is_read_heavy {
                     patterns.read_heavy_turns += 1;
+                    patterns.read_heavy_turn_tokens += turn_tokens;
+                    session_has_read_heavy = true;
+                }
+
+                if is_repeated_loop {
+                    patterns.repeated_loop_turn_tokens += turn_tokens;
                 }
 
                 let tool_summary = turn.tool_summary();
 
-                all_turns.push((
-                    session_id.clone(),
-                    turn.number,
-                    turn_tokens,
-                    signals.clone(),
-                    tool_summary.clone(),
-                ));
+                all_turns.push(TurnAnalysis {
+                    session_id: session_id.clone(),
+                    turn_number: turn.number,
+                    tokens: turn_tokens,
+                    signals: signals.clone(),
+                    tool_summary: tool_summary.clone(),
+                    cache_read_pct: turn_cache_read_pct,
+                    read_count: turn_read,
+                    edit_count: turn_edit,
+                    repeated_commands: turn_repeated_commands.clone(),
+                    is_expensive,
+                    is_read_heavy,
+                    is_context_heavy: is_turn_context_heavy,
+                    is_repeated_loop,
+                });
 
                 // Collect notable turns for recommendation evidence
                 let is_notable = is_expensive
@@ -263,7 +412,6 @@ pub fn run(
                         tokens: turn_tokens,
                         reads: turn_read,
                         edits: turn_edit,
-                        repeated_commands: turn_repeated_commands,
                     });
                 }
 
@@ -282,7 +430,9 @@ pub fn run(
             if session_has_repeats {
                 patterns.sessions_with_repeats += 1;
             }
-            if session_total_tools > 0 && session_total_bash * 2 > session_total_tools {
+            let session_bash_heavy =
+                session_total_tools > 0 && session_total_bash * 2 > session_total_tools;
+            if session_bash_heavy {
                 patterns.sessions_bash_heavy += 1;
             }
 
@@ -292,6 +442,14 @@ pub fn run(
                 total_tokens: total,
                 est_cost: est,
                 cache_read_pct,
+                flags: SessionFlags {
+                    context_heavy: cache_read_pct >= 80,
+                    read_heavy: session_has_read_heavy,
+                    bash_heavy: session_bash_heavy,
+                    repeated_loop: session_has_repeats,
+                    expensive: session_has_expensive,
+                },
+                top_tools: tool_totals,
                 biggest_turn,
             });
         }
@@ -300,7 +458,7 @@ pub fn run(
     // Sort sessions by tokens (primary metric)
     analyses.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
     // Sort all turns by tokens
-    all_turns.sort_by(|a, b| b.2.cmp(&a.2));
+    all_turns.sort_by(|a, b| b.tokens.cmp(&a.tokens));
 
     // -- build recommendations --
     let mut top_repeated: Vec<(String, u64)> = patterns
@@ -310,273 +468,525 @@ pub fn run(
         .map(|(cmd, count)| (cmd.clone(), *count))
         .collect();
     top_repeated.sort_by(|a, b| b.1.cmp(&a.1));
+    let grand_total = total_input + total_output + total_cache_create + total_cache_read;
 
     let pattern_data = PatternData {
         sessions_analyzed: patterns.sessions_analyzed,
+        total_tokens: grand_total,
         context_heavy_sessions: patterns.context_heavy_sessions,
+        context_heavy_session_tokens: patterns.context_heavy_session_tokens,
         sessions_with_repeats: patterns.sessions_with_repeats,
+        repeated_loop_turn_tokens: patterns.repeated_loop_turn_tokens,
         expensive_turns: patterns.expensive_turns,
         expensive_read_heavy: patterns.expensive_read_heavy,
         expensive_context_heavy: patterns.expensive_context_heavy,
         read_heavy_turns: patterns.read_heavy_turns,
-        avg_cache_read_pct: patterns.avg_cache_read_pct,
+        read_heavy_turn_tokens: patterns.read_heavy_turn_tokens,
         repeated_commands: top_repeated,
         notable_turns,
     };
 
     let recs = recommendations::detect(&pattern_data);
+    let concentration = compute_concentration_metrics(&analyses, &all_turns, grand_total);
+    let drivers = rank_cost_drivers(&analyses, &all_turns, grand_total, &patterns);
+    let findings = generate_key_findings(&drivers, &concentration);
+    let observed_patterns = collect_observed_patterns(&patterns);
 
-    // -- emit-claude-md: print only snippets and exit --
-    if emit_claude_md {
-        render_emit_claude_md(&recs);
-        return Ok(());
-    }
-
-    if json {
-        return render_json(
-            &s,
-            &analyses,
-            &all_turns,
+    Ok(SummaryReport {
+        since,
+        headline: HeadlineMetrics {
+            total_sessions: s.total_sessions,
+            running_sessions: s.running_sessions,
+            finished_sessions: s.finished_sessions,
+            total_events: s.total_events,
+            total_tool_calls: s.total_tool_calls,
             total_input,
             total_output,
             total_cache_create,
             total_cache_read,
+            grand_total,
             sessions_with_tokens,
             total_est_cost,
-            &repo_tokens,
-            &patterns,
-            &recs,
-        );
+        },
+        top_tools: s
+            .top_tools
+            .iter()
+            .map(|(name, count)| ToolUsage {
+                name: name.clone(),
+                count: *count,
+            })
+            .collect(),
+        top_repos: s
+            .top_repos
+            .iter()
+            .map(|(path, event_count)| RepoUsage {
+                path: path.clone(),
+                event_count: *event_count,
+                tokens: repo_tokens.get(path).copied().unwrap_or(0),
+            })
+            .collect(),
+        sessions: analyses,
+        turns: all_turns,
+        key_findings: findings,
+        concentration,
+        observed_patterns,
+        cost_drivers: drivers,
+        recommendations: recs,
+        pricing_enabled: pricing_config.is_some(),
+    })
+}
+
+fn session_tool_totals(events: &[crate::models::event::Event]) -> Vec<SessionToolUsage> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for event in events {
+        if event.event_type == crate::models::event::EventType::PreToolUse {
+            if let Some(ref name) = event.tool_name {
+                *counts.entry(name.clone()).or_default() += 1;
+            }
+        }
     }
 
-    // -- text output --
-    if let Some(ref dt) = since {
+    let mut tools: Vec<SessionToolUsage> = counts
+        .into_iter()
+        .map(|(name, count)| SessionToolUsage { name, count })
+        .collect();
+    tools.sort_by(|a, b| b.count.cmp(&a.count));
+    tools.truncate(5);
+    tools
+}
+
+fn render_compact_report(report: &SummaryReport) {
+    render_report_header(report);
+    render_token_usage(report);
+    render_top_tools(&report.top_tools);
+    render_top_repos(&report.top_repos);
+    render_biggest_sessions(&report.sessions[..report.sessions.len().min(5)]);
+    render_key_findings(&report.key_findings);
+    render_compact_recommendations(&report.recommendations);
+}
+
+fn render_detailed_report(report: &SummaryReport, ai_notes: &[AiNote]) {
+    render_report_header(report);
+    render_token_usage(report);
+    render_top_tools(&report.top_tools);
+    render_top_repos(&report.top_repos);
+    render_biggest_sessions(&report.sessions[..report.sessions.len().min(5)]);
+    render_biggest_turns(&report.turns[..report.turns.len().min(5)]);
+    render_key_findings(&report.key_findings);
+    render_cost_concentration(&report.concentration, report.headline.total_est_cost);
+    render_observed_patterns(&report.observed_patterns);
+    render_cost_drivers(&report.cost_drivers);
+    render_recommendations(&report.recommendations);
+    render_ai_notes(ai_notes);
+}
+
+fn render_report_header(report: &SummaryReport) {
+    if let Some(ref dt) = report.since {
         println!("Since: {}", dt.format("%Y-%m-%d %H:%M"));
         println!();
     }
 
     println!(
         "Sessions:   {} total ({} running, {} finished)",
-        s.total_sessions, s.running_sessions, s.finished_sessions
+        report.headline.total_sessions,
+        report.headline.running_sessions,
+        report.headline.finished_sessions
     );
-    println!("Events:     {}", s.total_events);
-    println!("Tool calls: {}", s.total_tool_calls);
+    println!("Events:     {}", report.headline.total_events);
+    println!("Tool calls: {}", report.headline.total_tool_calls);
+}
 
-    if sessions_with_tokens > 0 {
-        let grand_total = total_input + total_output + total_cache_create + total_cache_read;
-        println!();
-        println!("Token usage ({sessions_with_tokens} sessions with transcript data):");
-        println!("  input:          {:>10}", fmt::tokens(total_input));
-        println!("  output:         {:>10}", fmt::tokens(total_output));
-        println!("  cache creation: {:>10}", fmt::tokens(total_cache_create));
-        println!("  cache read:     {:>10}", fmt::tokens(total_cache_read));
-        println!("  total:          {:>10}", fmt::tokens(grand_total));
-
-        if pricing_config.is_some() && total_est_cost > 0.0 {
-            println!("  est. cost:      {:>10}", fmt::cost(total_est_cost));
-        }
+fn render_token_usage(report: &SummaryReport) {
+    if report.headline.sessions_with_tokens == 0 {
+        return;
     }
 
-    if !s.top_tools.is_empty() {
-        println!();
-        println!("Top tools:");
-        for (tool, count) in &s.top_tools {
-            println!("  {:>6}  {tool}", count);
-        }
+    println!();
+    println!(
+        "Token usage ({} sessions with transcript data):",
+        report.headline.sessions_with_tokens
+    );
+    println!(
+        "  input:          {:>10}",
+        fmt::tokens(report.headline.total_input)
+    );
+    println!(
+        "  output:         {:>10}",
+        fmt::tokens(report.headline.total_output)
+    );
+    println!(
+        "  cache creation: {:>10}",
+        fmt::tokens(report.headline.total_cache_create)
+    );
+    println!(
+        "  cache read:     {:>10}",
+        fmt::tokens(report.headline.total_cache_read)
+    );
+    println!(
+        "  total:          {:>10}",
+        fmt::tokens(report.headline.grand_total)
+    );
+
+    if report.pricing_enabled && report.headline.total_est_cost > 0.0 {
+        println!(
+            "  est. cost:      {:>10}",
+            fmt::cost(report.headline.total_est_cost)
+        );
+    }
+}
+
+fn render_top_tools(top_tools: &[ToolUsage]) {
+    if top_tools.is_empty() {
+        return;
     }
 
-    if !s.top_repos.is_empty() {
-        println!();
-        println!("Top repos:");
-        for (repo, count) in &s.top_repos {
-            let tokens_str = repo_tokens
-                .get(repo)
-                .filter(|t| **t > 0)
-                .map(|t| format!("  {}", fmt::tokens(*t)))
-                .unwrap_or_default();
-            println!(
-                "  {:>6}  {}{}",
-                count,
-                fmt::ellipsize(repo, 50),
-                tokens_str,
-            );
-        }
+    println!();
+    println!("Top tools:");
+    for tool in top_tools {
+        println!("  {:>6}  {}", tool.count, tool.name);
+    }
+}
+
+fn render_top_repos(top_repos: &[RepoUsage]) {
+    if top_repos.is_empty() {
+        return;
     }
 
-    // -- biggest sessions by tokens --
-    if !analyses.is_empty() {
-        println!();
-        println!("Biggest sessions by tokens:");
-        for sa in analyses.iter().take(5) {
-            let id_short = &sa.session_id[..sa.session_id.len().min(8)];
-            let repo_display = sa
-                .repo
-                .as_deref()
-                .map(|r| fmt::ellipsize(r, 30))
-                .unwrap_or_else(|| "-".to_string());
-            let cost_str = if sa.est_cost > 0.0 {
-                format!("  ~{}", fmt::cost(sa.est_cost))
+    println!();
+    println!("Top repos:");
+    for repo in top_repos {
+        let tokens_str = if repo.tokens > 0 {
+            format!("  {}", fmt::tokens(repo.tokens))
+        } else {
+            String::new()
+        };
+        println!(
+            "  {:>6}  {}{}",
+            repo.event_count,
+            fmt::ellipsize(&repo.path, 50),
+            tokens_str
+        );
+    }
+}
+
+fn render_biggest_sessions(sessions: &[SessionAnalysis]) {
+    if sessions.is_empty() {
+        return;
+    }
+
+    println!();
+    println!("Biggest sessions:");
+    for session in sessions {
+        let id_short = &session.session_id[..session.session_id.len().min(8)];
+        let repo_display = session
+            .repo
+            .as_deref()
+            .map(|r| fmt::ellipsize(r, 30))
+            .unwrap_or_else(|| "-".to_string());
+        let cost_str = if session.est_cost > 0.0 {
+            format!("  ~{}", fmt::cost(session.est_cost))
+        } else {
+            String::new()
+        };
+        let cache_str = if session.cache_read_pct >= 80 {
+            format!("  ({}% cache read)", session.cache_read_pct)
+        } else {
+            String::new()
+        };
+
+        println!(
+            "  {:<10} {:>10}{}{}  {}",
+            id_short,
+            fmt::tokens(session.total_tokens),
+            cost_str,
+            cache_str,
+            repo_display,
+        );
+
+        if let Some((turn_num, turn_tokens, ref signals, ref tools)) = session.biggest_turn {
+            let pct = if session.total_tokens > 0 {
+                (turn_tokens as f64 / session.total_tokens as f64 * 100.0) as u64
             } else {
-                String::new()
+                0
             };
-            let cache_str = if sa.cache_read_pct >= 80 {
-                format!("  ({}% cache read)", sa.cache_read_pct)
-            } else {
-                String::new()
-            };
-
-            println!(
-                "  {:<10} {:>10}{}{}  {}",
-                id_short,
-                fmt::tokens(sa.total_tokens),
-                cost_str,
-                cache_str,
-                repo_display,
-            );
-
-            // Show dominant turn for this session
-            if let Some((turn_num, turn_tokens, ref signals, ref tools)) = sa.biggest_turn {
-                let pct = if sa.total_tokens > 0 {
-                    (turn_tokens as f64 / sa.total_tokens as f64 * 100.0) as u64
-                } else {
-                    0
-                };
-                let signal_str = if signals.is_empty() {
-                    String::new()
-                } else {
-                    format!("  [{}]", signals.join(", "))
-                };
-                println!(
-                    "             └ turn #{turn_num}: {} ({pct}% of session)  {tools}{signal_str}",
-                    fmt::tokens(turn_tokens),
-                );
-            }
-        }
-    }
-
-    // -- biggest individual turns across all sessions --
-    if all_turns.len() > 1 {
-        println!();
-        println!("Biggest turns by tokens:");
-        for (session_id, turn_num, tokens, signals, tools) in all_turns.iter().take(5) {
-            let id_short = &session_id[..session_id.len().min(8)];
             let signal_str = if signals.is_empty() {
                 String::new()
             } else {
                 format!("  [{}]", signals.join(", "))
             };
             println!(
-                "  {:<10} #{:<3} {:>10}  {tools}{signal_str}",
-                id_short,
-                turn_num,
-                fmt::tokens(*tokens),
+                "             └ turn #{turn_num}: {} ({pct}% of session)  {tools}{signal_str}",
+                fmt::tokens(turn_tokens),
             );
         }
     }
+}
 
-    // -- key findings --
-    let grand_total = total_input + total_output + total_cache_create + total_cache_read;
-    let findings = generate_key_findings(&analyses, grand_total, &patterns);
-    if !findings.is_empty() {
-        println!();
-        println!("Key findings:");
-        for f in &findings {
-            println!("  - {f}");
-        }
+fn render_biggest_turns(turns: &[TurnAnalysis]) {
+    if turns.is_empty() {
+        return;
     }
 
-    // -- observed patterns (metrics only) --
-    render_patterns(&patterns);
-
-    // -- recommendations --
-    render_recommendations(&recs);
-
-    // -- AI explanation --
-    if explain {
-        let payload = build_explain_payload(
-            &all_turns,
-            total_input,
-            total_output,
-            total_cache_create,
-            total_cache_read,
-            sessions_with_tokens,
-            &patterns,
-            since,
-            &recs,
+    println!();
+    println!("Biggest turns:");
+    for turn in turns {
+        let id_short = &turn.session_id[..turn.session_id.len().min(8)];
+        let signal_str = if turn.signals.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", turn.signals.join(", "))
+        };
+        println!(
+            "  {:<10} #{:<3} {:>10}  {}{}",
+            id_short,
+            turn.turn_number,
+            fmt::tokens(turn.tokens),
+            turn.tool_summary,
+            signal_str,
         );
-        run_explain(&payload);
+    }
+}
+
+fn render_key_findings(findings: &[String]) {
+    if findings.is_empty() {
+        return;
     }
 
-    // -- disclaimer --
-    if pricing_config.is_some() && total_est_cost > 0.0 {
+    println!();
+    println!("Key findings:");
+    for finding in findings {
+        println!("  - {finding}");
+    }
+}
+
+fn render_compact_recommendations(recs: &[Recommendation]) {
+    let compact = compact_recommendations(recs);
+    if compact.is_empty() {
+        return;
+    }
+
+    println!();
+    println!("Recommendations:");
+    for (i, rec) in compact.iter().enumerate() {
+        println!(
+            "  #{} {:<6} {}",
+            i + 1,
+            format!("{}", rec.priority),
+            rec.title
+        );
+        println!("      Why: {}", rec.why);
+        println!("      Action: {}", rec.action);
         println!();
-        println!("Costs estimated from ~/.agentops/pricing.json. Not official billing.");
+    }
+}
+
+fn compact_recommendations(recs: &[Recommendation]) -> Vec<CompactRecommendation> {
+    recs.iter()
+        .map(|rec| CompactRecommendation {
+            priority: rec.priority,
+            title: rec.snippet_title.clone(),
+            why: rec.evidence.clone(),
+            action: rec.action.clone(),
+        })
+        .collect()
+}
+
+fn render_observed_patterns(lines: &[String]) {
+    if lines.is_empty() {
+        return;
     }
 
-    Ok(())
+    println!();
+    println!("Observed patterns:");
+    for line in lines {
+        println!("  {line}");
+    }
+}
+
+fn render_ai_notes(ai_notes: &[AiNote]) {
+    if ai_notes.is_empty() {
+        return;
+    }
+
+    println!();
+    println!("AI notes:");
+    for (i, note) in ai_notes.iter().take(2).enumerate() {
+        println!("  {}. {}", i + 1, note.title);
+        println!("     Evidence: {}", note.evidence);
+        println!("     Suggestion: {}", note.suggestion);
+    }
 }
 
 /// Generate key findings: high-level conclusions from the data.
 fn generate_key_findings(
-    analyses: &[SessionAnalysis],
-    grand_total: u64,
-    patterns: &PatternCounts,
+    drivers: &[CostDriver],
+    concentration: &ConcentrationMetrics,
 ) -> Vec<String> {
     let mut findings = Vec::new();
-    let n = patterns.sessions_analyzed;
-    if n < 2 {
+    if concentration.max_session_tokens == 0 {
         return findings;
     }
 
-    // Token concentration
-    if analyses.len() >= 3 && grand_total > 0 {
-        let top_n = 3.min(analyses.len());
-        let top_tokens: u64 = analyses.iter().take(top_n).map(|a| a.total_tokens).sum();
-        let pct = (top_tokens as f64 / grand_total as f64 * 100.0) as u64;
-        if pct >= 70 {
+    if concentration.top_3_sessions_pct >= 70 {
+        findings.push(format!(
+            "Top 3 sessions account for {}% of total tokens.",
+            concentration.top_3_sessions_pct
+        ));
+    }
+
+    if let Some(primary) = drivers.first() {
+        findings.push(match primary.title.as_str() {
+            "Context-heavy sessions" => {
+                "The largest cost driver was long context-heavy sessions, not output size."
+                    .to_string()
+            }
+            "Exploration-heavy turns" => {
+                "The largest cost driver was read-heavy exploration before edits began."
+                    .to_string()
+            }
+            "Repeated validation loops" => {
+                "The largest cost driver was repeated validation work rather than new implementation."
+                    .to_string()
+            }
+            _ => format!("The largest cost driver was {}.", primary.title.to_lowercase()),
+        });
+    }
+
+    if drivers.len() > 1 {
+        let secondary: Vec<&str> = drivers
+            .iter()
+            .skip(1)
+            .take(2)
+            .map(|driver| match driver.title.as_str() {
+                "Context-heavy sessions" => "context-heavy sessions",
+                "Exploration-heavy turns" => "read-heavy exploration",
+                "Repeated validation loops" => "repeated validation loops",
+                _ => driver.title.as_str(),
+            })
+            .collect();
+
+        if !secondary.is_empty() {
             findings.push(format!(
-                "{}% of tokens came from {} sessions.",
-                pct, top_n,
+                "{} were secondary waste sources.",
+                join_labels(&secondary)
             ));
         }
     }
 
-    // Dominant cost driver
-    let avg_cache = if n > 0 {
-        (patterns.avg_cache_read_pct / n as f64) as u64
-    } else {
-        0
-    };
-    if avg_cache >= 70 {
-        findings.push(format!(
-            "Context dominates cost: avg {}% of tokens are cache reads.",
-            avg_cache,
-        ));
-    }
-
-    // Expensive turn pattern
-    if patterns.expensive_turns >= 2 {
-        if patterns.expensive_read_heavy * 2 >= patterns.expensive_turns
-            && patterns.expensive_read_heavy >= 2
-        {
-            findings.push(
-                "Most expensive turns were read-heavy (exploration without edits).".to_string(),
-            );
-        } else if patterns.expensive_context_heavy * 2 >= patterns.expensive_turns
-            && patterns.expensive_context_heavy >= 2
-        {
-            findings.push(
-                "Most expensive turns were context-heavy (accumulated session state).".to_string(),
-            );
-        }
-    }
-
+    findings.truncate(3);
     findings
 }
 
-fn render_patterns(p: &PatternCounts) {
-    if p.sessions_analyzed < 2 {
+fn join_labels(labels: &[&str]) -> String {
+    match labels {
+        [] => String::new(),
+        [one] => capitalize_label(one),
+        [first, second] => format!("{} and {}", capitalize_label(first), second),
+        _ => {
+            let mut items = labels.to_vec();
+            let last = items.pop().unwrap();
+            format!("{} and {}", capitalize_label(&items.join(", ")), last)
+        }
+    }
+}
+
+fn capitalize_label(label: &str) -> String {
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn compute_concentration_metrics(
+    analyses: &[SessionAnalysis],
+    all_turns: &[TurnAnalysis],
+    grand_total: u64,
+) -> ConcentrationMetrics {
+    let session_tokens: Vec<u64> = analyses.iter().map(|a| a.total_tokens).collect();
+    let turn_tokens: Vec<u64> = all_turns.iter().map(|t| t.tokens).collect();
+    let total_est_cost: f64 = analyses.iter().map(|a| a.est_cost).sum();
+    let top_3_cost: f64 = analyses.iter().take(3).map(|a| a.est_cost).sum();
+
+    ConcentrationMetrics {
+        top_3_sessions_pct: pct_of(
+            analyses.iter().take(3).map(|a| a.total_tokens).sum(),
+            grand_total,
+        ),
+        top_5_turns_pct: pct_of(
+            all_turns.iter().take(5).map(|t| t.tokens).sum(),
+            grand_total,
+        ),
+        median_session_tokens: median(&session_tokens),
+        max_session_tokens: session_tokens.into_iter().max().unwrap_or(0),
+        median_turn_tokens: median(&turn_tokens),
+        max_turn_tokens: turn_tokens.into_iter().max().unwrap_or(0),
+        top_3_sessions_cost_pct: if total_est_cost > 0.0 {
+            Some(((top_3_cost / total_est_cost) * 100.0) as u64)
+        } else {
+            None
+        },
+    }
+}
+
+fn median(values: &[u64]) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 0 {
+        (sorted[mid - 1] + sorted[mid]) / 2
+    } else {
+        sorted[mid]
+    }
+}
+
+fn pct_of(part: u64, total: u64) -> u64 {
+    if total == 0 {
+        0
+    } else {
+        ((part as f64 / total as f64) * 100.0) as u64
+    }
+}
+
+fn render_cost_concentration(concentration: &ConcentrationMetrics, total_est_cost: f64) {
+    if concentration.max_session_tokens == 0 && concentration.max_turn_tokens == 0 {
         return;
+    }
+
+    println!();
+    println!("Cost concentration:");
+    println!(
+        "  Top 3 sessions: {}% of total tokens",
+        concentration.top_3_sessions_pct
+    );
+    println!(
+        "  Top 5 turns:    {}% of total tokens",
+        concentration.top_5_turns_pct
+    );
+    println!(
+        "  Median session: {} vs max {}",
+        fmt::tokens(concentration.median_session_tokens),
+        fmt::tokens(concentration.max_session_tokens),
+    );
+    println!(
+        "  Median turn:    {} vs max {}",
+        fmt::tokens(concentration.median_turn_tokens),
+        fmt::tokens(concentration.max_turn_tokens),
+    );
+    if total_est_cost > 0.0 {
+        if let Some(cost_pct) = concentration.top_3_sessions_cost_pct {
+            println!("  Top 3 sessions: {}% of estimated cost", cost_pct);
+        }
+    }
+}
+
+fn collect_observed_patterns(p: &PatternCounts) -> Vec<String> {
+    if p.sessions_analyzed < 2 {
+        return Vec::new();
     }
 
     let n = p.sessions_analyzed;
@@ -658,21 +1068,143 @@ fn render_patterns(p: &PatternCounts) {
         .collect();
     top_cmds.sort_by(|a, b| b.1.cmp(a.1));
 
-    if lines.is_empty() && top_cmds.is_empty() {
+    for (cmd, count) in top_cmds.iter().take(3) {
+        lines.push(format!("Repeated command across sessions: {count}x  {cmd}"));
+    }
+
+    lines
+}
+
+fn rank_cost_drivers(
+    analyses: &[SessionAnalysis],
+    all_turns: &[TurnAnalysis],
+    grand_total: u64,
+    patterns: &PatternCounts,
+) -> Vec<CostDriver> {
+    let mut drivers = Vec::new();
+
+    if patterns.context_heavy_session_tokens > 0 {
+        let mut top_sessions: Vec<&SessionAnalysis> =
+            analyses.iter().filter(|s| s.cache_read_pct >= 80).collect();
+        top_sessions.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+        let example = top_sessions
+            .iter()
+            .take(1)
+            .map(|s| {
+                format!(
+                    "{} ({} tokens, {}% cache read)",
+                    &s.session_id[..s.session_id.len().min(8)],
+                    fmt::tokens(s.total_tokens),
+                    s.cache_read_pct
+                )
+            })
+            .next();
+
+        drivers.push(CostDriver {
+            title: "Context-heavy sessions".to_string(),
+            why: "dominant source of token spend in this dataset.".to_string(),
+            evidence: format!(
+                "{}/{} sessions were context-heavy; those sessions accounted for {} of total tokens{}",
+                patterns.context_heavy_sessions,
+                patterns.sessions_analyzed,
+                format!("{}%", pct_of(patterns.context_heavy_session_tokens, grand_total)),
+                if let Some(example) = &example {
+                    format!("; largest example was {example}.")
+                } else {
+                    ".".to_string()
+                }
+            ),
+            score: patterns.context_heavy_session_tokens,
+        });
+    }
+
+    if patterns.read_heavy_turn_tokens > 0 {
+        let examples = all_turns
+            .iter()
+            .filter(|t| t.is_read_heavy)
+            .take(3)
+            .map(|t| {
+                format!(
+                    "{}#{} ({} tokens, {} reads, {} edits)",
+                    &t.session_id[..t.session_id.len().min(8)],
+                    t.turn_number,
+                    fmt::tokens(t.tokens),
+                    t.read_count,
+                    t.edit_count
+                )
+            })
+            .collect::<Vec<_>>();
+
+        drivers.push(CostDriver {
+            title: "Exploration-heavy turns".to_string(),
+            why: "large read-only turns consumed significant tokens without edits.".to_string(),
+            evidence: if let Some(example) = examples.first() {
+                format!(
+                    "{} read-heavy turns consumed {}; largest was {}.",
+                    patterns.read_heavy_turns,
+                    fmt::tokens(patterns.read_heavy_turn_tokens),
+                    example,
+                )
+            } else {
+                format!(
+                    "{} read-heavy turns consumed {}.",
+                    patterns.read_heavy_turns,
+                    fmt::tokens(patterns.read_heavy_turn_tokens)
+                )
+            },
+            score: patterns.read_heavy_turn_tokens,
+        });
+    }
+
+    if patterns.repeated_loop_turn_tokens > 0 {
+        let mut repeated: Vec<(&String, &u64)> = patterns
+            .repeated_commands
+            .iter()
+            .filter(|(_, c)| **c >= 2)
+            .collect();
+        repeated.sort_by(|a, b| b.1.cmp(a.1));
+        let command_evidence = repeated
+            .iter()
+            .take(3)
+            .map(|(cmd, count)| format!("{count}x {cmd}"))
+            .collect::<Vec<_>>();
+
+        drivers.push(CostDriver {
+            title: "Repeated validation loops".to_string(),
+            why: "recurring but smaller source of waste.".to_string(),
+            evidence: if let Some(command) = command_evidence.first() {
+                format!(
+                    "Repeated-command turns consumed {} across {} sessions; most repeated command was {}.",
+                    fmt::tokens(patterns.repeated_loop_turn_tokens),
+                    patterns.sessions_with_repeats,
+                    command,
+                )
+            } else {
+                format!(
+                    "Repeated-command turns consumed {} across {} sessions.",
+                    fmt::tokens(patterns.repeated_loop_turn_tokens),
+                    patterns.sessions_with_repeats
+                )
+            },
+            score: patterns.repeated_loop_turn_tokens,
+        });
+    }
+
+    drivers.sort_by(|a, b| b.score.cmp(&a.score));
+    drivers
+}
+
+fn render_cost_drivers(drivers: &[CostDriver]) {
+    if drivers.is_empty() {
         return;
     }
 
     println!();
-    println!("Observed patterns:");
-    for line in &lines {
-        println!("  {line}");
-    }
-
-    if !top_cmds.is_empty() {
-        println!("  Most repeated commands:");
-        for (cmd, count) in top_cmds.iter().take(3) {
-            println!("    {count}x  {cmd}");
-        }
+    println!("Cost drivers:");
+    for (i, driver) in drivers.iter().enumerate() {
+        println!("  {}. {}", i + 1, driver.title);
+        println!("     Why: {}", driver.why);
+        println!("     Evidence: {}", driver.evidence);
     }
 }
 
@@ -686,16 +1218,15 @@ fn render_recommendations(recs: &[Recommendation]) {
 
     for (i, rec) in recs.iter().enumerate() {
         println!();
-        println!("  #{} ({} priority)", i + 1, rec.priority);
-        println!();
+        println!("  Recommendation #{} ({} priority)", i + 1, rec.priority);
         println!("  Problem:");
-        println!("    {}", rec.rationale);
-        println!();
+        println!("    {}", rec.problem);
         println!("  Evidence:");
-        for ev in &rec.evidence {
-            println!("    {ev}");
-        }
-        println!();
+        println!("    {}", rec.evidence);
+        println!("  Impact:");
+        println!("    {}", rec.impact);
+        println!("  Action:");
+        println!("    {}", rec.action);
         println!("  CLAUDE.md snippet ({}):", rec.snippet_title);
         for line in rec.snippet_body.lines() {
             println!("    {line}");
@@ -714,6 +1245,9 @@ fn render_emit_claude_md(recs: &[Recommendation]) {
 
     for rec in recs {
         println!();
+        println!("### {}", rec.snippet_title);
+        println!("Reason: {}", rec.reason);
+        println!();
         for line in rec.snippet_body.lines() {
             println!("{line}");
         }
@@ -725,109 +1259,140 @@ fn render_emit_claude_md(recs: &[Recommendation]) {
 const EXPLAIN_TIMEOUT_SECS: u64 = 15;
 
 const EXPLAIN_SYSTEM_PROMPT: &str = "\
-Analyze Claude Code usage metrics. 1-4 bullets, each with:
-  Pattern: <observed fact with numbers>
-  Why: <why it may matter>
-  Try: <one action>
-Plain text only. No markdown/bold. Hedged language only (may, likely, worth trying). \
-Do not repeat already_recommended items. Cite only payload facts. Under 150 words.";
+Generate optional AI notes for a Claude Code optimization report.
+Return JSON only: {\"notes\":[{\"title\":\"...\",\"evidence\":\"...\",\"suggestion\":\"...\"}]}
+Rules:
+- Return at most 2 notes.
+- Return an empty notes array if you cannot add value beyond the deterministic findings.
+- Each note must build on the supplied findings/drivers, not restate them.
+- Each note must include one concrete operational suggestion.
+- Use decisive wording. Do not use: may, might, consider, worth trying, could.
+- Cite only facts present in the payload.
+- Keep each field to one sentence.";
 
-#[allow(clippy::too_many_arguments)]
-fn build_explain_payload(
-    all_turns: &[(String, usize, u64, Vec<String>, String)],
-    total_input: u64,
-    total_output: u64,
-    total_cache_create: u64,
-    total_cache_read: u64,
-    sessions_with_tokens: u64,
-    patterns: &PatternCounts,
-    since: Option<DateTime<Utc>>,
-    recs: &[Recommendation],
-) -> serde_json::Value {
-    let n = patterns.sessions_analyzed;
-
-    let period = since
+fn build_explain_payload(report: &SummaryReport) -> serde_json::Value {
+    let period = report
+        .since
         .map(|dt| format!("since {}", dt.format("%Y-%m-%d")))
         .unwrap_or_else(|| "all time".to_string());
 
-    let fmt_ratio = |count: u64| format!("{count}/{n}");
-
-    let biggest_turns_json: Vec<serde_json::Value> = all_turns
+    let biggest_turns_json: Vec<serde_json::Value> = report
+        .turns
         .iter()
         .take(3)
-        .map(|(sid, num, tokens, signals, tools)| {
-            let id_short = &sid[..sid.len().min(8)];
+        .map(|turn| {
+            let id_short = &turn.session_id[..turn.session_id.len().min(8)];
             json!({
                 "session": id_short,
-                "turn": num,
-                "tokens": tokens,
-                "signals": signals,
-                "tools": tools,
+                "turn": turn.turn_number,
+                "tokens": turn.tokens,
+                "cache_read_pct": turn.cache_read_pct,
+                "signals": &turn.signals,
+                "tools": &turn.tool_summary,
             })
         })
         .collect();
 
-    let mut top_repeated: Vec<(&String, &u64)> = patterns
-        .repeated_commands
-        .iter()
-        .filter(|(_, c)| **c >= 2)
-        .collect();
-    top_repeated.sort_by(|a, b| b.1.cmp(a.1));
-    let repeated_json: Vec<serde_json::Value> = top_repeated
+    let top_sessions_json: Vec<serde_json::Value> = report
+        .sessions
         .iter()
         .take(3)
-        .map(|(cmd, count)| json!({"command": cmd, "sessions": count}))
+        .map(|session| {
+            json!({
+                "session": &session.session_id[..session.session_id.len().min(8)],
+                "tokens": session.total_tokens,
+                "cache_read_pct": session.cache_read_pct,
+                "estimated_cost_usd": session.est_cost,
+            })
+        })
         .collect();
 
-    let already_recommended: Vec<String> = recs
+    let repeated_json: Vec<serde_json::Value> = report
+        .observed_patterns
         .iter()
-        .map(|r| format!("{}: {}", r.snippet_title, r.rationale))
+        .filter(|line| line.starts_with("Repeated command across sessions:"))
+        .take(3)
+        .map(|line| json!({ "line": line }))
         .collect();
 
-    let avg_cache = if n > 0 {
-        (patterns.avg_cache_read_pct / n as f64) as u64
-    } else {
-        0
-    };
+    let recommendations_json: Vec<serde_json::Value> = report
+        .recommendations
+        .iter()
+        .map(|r| {
+            json!({
+                "title": &r.snippet_title,
+                "reason": &r.reason,
+                "problem": &r.problem,
+                "impact": &r.impact,
+                "action": &r.action,
+            })
+        })
+        .collect();
 
-    let grand_total = total_input + total_output + total_cache_create + total_cache_read;
-    let cache_read_pct = if grand_total > 0 {
-        (total_cache_read as f64 / grand_total as f64 * 100.0) as u64
+    let cache_read_pct = if report.headline.grand_total > 0 {
+        (report.headline.total_cache_read as f64 / report.headline.grand_total as f64 * 100.0)
+            as u64
     } else {
         0
     };
 
     json!({
         "period": period,
-        "sessions": sessions_with_tokens,
-        "total_tokens": grand_total,
+        "sessions": report.headline.sessions_with_tokens,
+        "total_tokens": report.headline.grand_total,
         "cache_read_pct": cache_read_pct,
-        "patterns": {
-            "context_heavy": fmt_ratio(patterns.context_heavy_sessions),
-            "bash_heavy": fmt_ratio(patterns.sessions_bash_heavy),
-            "repeats": fmt_ratio(patterns.sessions_with_repeats),
-            "idle_gaps": fmt_ratio(patterns.sessions_with_idle_gaps),
-            "avg_cache_read_pct": avg_cache,
-            "expensive_turns": patterns.expensive_turns,
-            "read_heavy_turns": patterns.read_heavy_turns,
+        "findings": report.key_findings,
+        "concentration": {
+            "top_3_sessions_pct": report.concentration.top_3_sessions_pct,
+            "top_5_turns_pct": report.concentration.top_5_turns_pct,
+            "median_session_tokens": report.concentration.median_session_tokens,
+            "max_session_tokens": report.concentration.max_session_tokens,
+            "median_turn_tokens": report.concentration.median_turn_tokens,
+            "max_turn_tokens": report.concentration.max_turn_tokens,
         },
+        "patterns": report.observed_patterns,
+        "top_sessions": top_sessions_json,
         "top_repeated_commands": repeated_json,
         "biggest_turns": biggest_turns_json,
-        "already_recommended": already_recommended,
+        "cost_drivers": report.cost_drivers.iter().map(|d| {
+            json!({
+                "title": &d.title,
+                "why": &d.why,
+                "evidence": &d.evidence,
+            })
+        }).collect::<Vec<_>>(),
+        "recommendations": recommendations_json,
     })
 }
 
-fn run_explain(payload: &serde_json::Value) {
+#[derive(serde::Deserialize)]
+struct ExplainResponse {
+    #[serde(default)]
+    notes: Vec<AiNote>,
+}
+
+#[derive(serde::Deserialize)]
+struct AiNote {
+    title: String,
+    evidence: String,
+    suggestion: String,
+}
+
+fn fetch_ai_notes(report: &SummaryReport) -> Vec<AiNote> {
     use std::io::Write;
 
+    if report.cost_drivers.is_empty()
+        || (report.concentration.top_3_sessions_pct < 70
+            && report.cost_drivers.iter().all(|d| d.score < 100_000))
+    {
+        return Vec::new();
+    }
+
+    let payload = build_explain_payload(report);
     let prompt = format!(
         "Metrics:\n{}",
-        serde_json::to_string(payload).unwrap_or_default()
+        serde_json::to_string(&payload).unwrap_or_default()
     );
-
-    // Show loading indicator before spawning
-    print!("\nAI analysis: generating...");
-    let _ = std::io::stdout().flush();
 
     let mut child = match std::process::Command::new("claude")
         .arg("-p")
@@ -849,11 +1414,7 @@ fn run_explain(payload: &serde_json::Value) {
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => {
-            clear_loading_line();
-            eprintln!("AI analysis unavailable: failed to launch `claude`: {e}");
-            return;
-        }
+        Err(_) => return Vec::new(),
     };
 
     // Write prompt to stdin, then close to signal EOF
@@ -873,57 +1434,35 @@ fn run_explain(payload: &serde_json::Value) {
     let timeout = std::time::Duration::from_secs(EXPLAIN_TIMEOUT_SECS);
     match rx.recv_timeout(timeout) {
         Ok(Ok(output)) => {
-            clear_loading_line();
-
             if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stderr = stderr.trim();
-                eprint!("AI analysis unavailable: `claude` exited with {}", output.status);
-                if !stderr.is_empty() {
-                    eprintln!(" ({stderr})");
-                } else {
-                    eprintln!();
-                }
-                return;
+                return Vec::new();
             }
 
             let text = String::from_utf8_lossy(&output.stdout);
             let text = text.trim();
             if text.is_empty() {
-                eprintln!("AI analysis unavailable: empty response");
-                return;
+                return Vec::new();
             }
 
-            println!("AI analysis:");
-            for line in text.lines() {
-                println!("  {line}");
-            }
+            let response: ExplainResponse = match serde_json::from_str(text) {
+                Ok(response) => response,
+                Err(_) => {
+                    return Vec::new();
+                }
+            };
+
+            response.notes.into_iter().take(2).collect()
         }
-        Ok(Err(e)) => {
-            clear_loading_line();
-            eprintln!("AI analysis unavailable: {e}");
-        }
+        Ok(Err(_)) => Vec::new(),
         Err(_) => {
             // Timed out — kill via the saved pid
             let _ = std::process::Command::new("kill")
                 .args(["-9", &child_pid.to_string()])
                 .status();
-            clear_loading_line();
-            eprintln!(
-                "AI analysis unavailable: timed out after {EXPLAIN_TIMEOUT_SECS}s"
-            );
+            Vec::new()
         }
     }
 }
-
-/// Clear the "generating..." loading line
-fn clear_loading_line() {
-    use std::io::Write;
-    // \r returns to start of line, \x1b[2K clears entire line
-    print!("\r\x1b[2K");
-    let _ = std::io::stdout().flush();
-}
-
 
 /// Normalize a bash command for cross-session comparison.
 /// Strips path prefixes and truncation markers to group equivalent commands.
@@ -937,24 +1476,9 @@ fn normalize_command(cmd: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_json(
-    s: &crate::store::Summary,
-    analyses: &[SessionAnalysis],
-    all_turns: &[(String, usize, u64, Vec<String>, String)],
-    total_input: u64,
-    total_output: u64,
-    total_cache_create: u64,
-    total_cache_read: u64,
-    sessions_with_tokens: u64,
-    total_est_cost: f64,
-    repo_tokens: &HashMap<String, u64>,
-    patterns: &PatternCounts,
-    recs: &[Recommendation],
-) -> Result<()> {
-    let grand_total = total_input + total_output + total_cache_create + total_cache_read;
-
-    let sessions_json: Vec<serde_json::Value> = analyses
+fn render_json(report: &SummaryReport) -> Result<()> {
+    let sessions_json: Vec<serde_json::Value> = report
+        .sessions
         .iter()
         .take(10)
         .map(|sa| {
@@ -970,8 +1494,8 @@ fn render_json(
                     })
                 });
             json!({
-                "session_id": sa.session_id,
-                "repo": sa.repo,
+                "session_id": &sa.session_id,
+                "repo": &sa.repo,
                 "total_tokens": sa.total_tokens,
                 "estimated_cost_usd": sa.est_cost,
                 "cache_read_pct": sa.cache_read_pct,
@@ -980,105 +1504,223 @@ fn render_json(
         })
         .collect();
 
-    let turns_json: Vec<serde_json::Value> = all_turns
+    let turns_json: Vec<serde_json::Value> = report
+        .turns
         .iter()
         .take(10)
-        .map(|(sid, num, tokens, signals, tools)| {
+        .map(|turn| {
             json!({
-                "session_id": sid,
-                "turn_number": num,
-                "tokens": tokens,
-                "signals": signals,
-                "tools": tools,
+                "session_id": &turn.session_id,
+                "turn_number": turn.turn_number,
+                "tokens": turn.tokens,
+                "signals": &turn.signals,
+                "tools": &turn.tool_summary,
+                "cache_read_pct": turn.cache_read_pct,
+                "read_count": turn.read_count,
+                "edit_count": turn.edit_count,
+                "repeated_commands": &turn.repeated_commands,
+                "is_expensive": turn.is_expensive,
+                "is_read_heavy": turn.is_read_heavy,
+                "is_context_heavy": turn.is_context_heavy,
+                "is_repeated_loop": turn.is_repeated_loop,
             })
         })
         .collect();
 
-    let top_tools_json: Vec<serde_json::Value> = s
+    let top_tools_json: Vec<serde_json::Value> = report
         .top_tools
         .iter()
-        .map(|(t, c)| json!({"name": t, "count": c}))
+        .map(|tool| json!({"name": tool.name, "count": tool.count}))
         .collect();
-    let top_repos_json: Vec<serde_json::Value> = s
+    let top_repos_json: Vec<serde_json::Value> = report
         .top_repos
         .iter()
-        .map(|(r, c)| {
-            let tokens = repo_tokens.get(r).copied().unwrap_or(0);
-            json!({"path": r, "events": c, "tokens": tokens})
-        })
+        .map(|repo| json!({"path": repo.path, "events": repo.event_count, "tokens": repo.tokens}))
         .collect();
 
-    let n = patterns.sessions_analyzed;
-    let avg_cache = if n > 0 {
-        (patterns.avg_cache_read_pct / n as f64) as u64
-    } else {
-        0
-    };
-
-    let mut top_repeated: Vec<(&String, &u64)> = patterns
-        .repeated_commands
-        .iter()
-        .filter(|(_, c)| **c >= 2)
-        .collect();
-    top_repeated.sort_by(|a, b| b.1.cmp(a.1));
-    let repeated_json: Vec<serde_json::Value> = top_repeated
-        .iter()
-        .take(5)
-        .map(|(cmd, count)| json!({"command": cmd, "sessions": count}))
-        .collect();
-
-    let recommendations_json: Vec<serde_json::Value> = recs
+    let recommendations_json: Vec<serde_json::Value> = report
+        .recommendations
         .iter()
         .map(|r| {
             json!({
                 "kind": format!("{}", r.kind),
                 "priority": format!("{}", r.priority),
-                "evidence": r.evidence,
-                "rationale": r.rationale,
-                "snippet_title": r.snippet_title,
-                "snippet_body": r.snippet_body,
+                "reason": &r.reason,
+                "problem": &r.problem,
+                "evidence": &r.evidence,
+                "impact": &r.impact,
+                "action": &r.action,
+                "snippet_title": &r.snippet_title,
+                "snippet_body": &r.snippet_body,
+            })
+        })
+        .collect();
+
+    let drivers_json: Vec<serde_json::Value> = report
+        .cost_drivers
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            json!({
+                "rank": i + 1,
+                "title": &d.title,
+                "why": &d.why,
+                "evidence": &d.evidence,
+                "score_tokens": d.score,
             })
         })
         .collect();
 
     let obj = json!({
         "sessions": {
-            "total": s.total_sessions,
-            "running": s.running_sessions,
-            "finished": s.finished_sessions,
+            "total": report.headline.total_sessions,
+            "running": report.headline.running_sessions,
+            "finished": report.headline.finished_sessions,
         },
-        "events": s.total_events,
-        "tool_calls": s.total_tool_calls,
+        "events": report.headline.total_events,
+        "tool_calls": report.headline.total_tool_calls,
         "tokens": {
-            "input": total_input,
-            "output": total_output,
-            "cache_creation": total_cache_create,
-            "cache_read": total_cache_read,
-            "total": grand_total,
-            "sessions_with_data": sessions_with_tokens,
+            "input": report.headline.total_input,
+            "output": report.headline.total_output,
+            "cache_creation": report.headline.total_cache_create,
+            "cache_read": report.headline.total_cache_read,
+            "total": report.headline.grand_total,
+            "sessions_with_data": report.headline.sessions_with_tokens,
         },
-        "estimated_cost_usd": total_est_cost,
+        "estimated_cost_usd": report.headline.total_est_cost,
         "top_tools": top_tools_json,
         "top_repos": top_repos_json,
         "biggest_sessions_by_tokens": sessions_json,
         "biggest_turns_by_tokens": turns_json,
-        "patterns": {
-            "sessions_analyzed": n,
-            "context_heavy_sessions": patterns.context_heavy_sessions,
-            "sessions_with_idle_gaps": patterns.sessions_with_idle_gaps,
-            "sessions_with_repeats": patterns.sessions_with_repeats,
-            "sessions_bash_heavy": patterns.sessions_bash_heavy,
-            "avg_cache_read_pct": avg_cache,
-            "expensive_turns": patterns.expensive_turns,
-            "expensive_bash_heavy": patterns.expensive_bash_heavy,
-            "expensive_read_heavy": patterns.expensive_read_heavy,
-            "expensive_edit_heavy": patterns.expensive_edit_heavy,
-            "expensive_context_heavy": patterns.expensive_context_heavy,
-            "read_heavy_turns": patterns.read_heavy_turns,
-            "top_repeated_commands": repeated_json,
+        "key_findings": report.key_findings,
+        "cost_concentration": {
+            "top_3_sessions_pct": report.concentration.top_3_sessions_pct,
+            "top_5_turns_pct": report.concentration.top_5_turns_pct,
+            "median_session_tokens": report.concentration.median_session_tokens,
+            "max_session_tokens": report.concentration.max_session_tokens,
+            "median_turn_tokens": report.concentration.median_turn_tokens,
+            "max_turn_tokens": report.concentration.max_turn_tokens,
+            "top_3_sessions_cost_pct": report.concentration.top_3_sessions_cost_pct,
         },
+        "observed_patterns": report.observed_patterns,
+        "cost_drivers": drivers_json,
         "recommendations": recommendations_json,
     });
     println!("{}", serde_json::to_string_pretty(&obj)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, total_tokens: u64, cache_read_pct: u64, est_cost: f64) -> SessionAnalysis {
+        SessionAnalysis {
+            session_id: id.to_string(),
+            repo: None,
+            total_tokens,
+            est_cost,
+            cache_read_pct,
+            flags: SessionFlags::default(),
+            top_tools: Vec::new(),
+            biggest_turn: None,
+        }
+    }
+
+    fn turn(
+        session_id: &str,
+        turn_number: usize,
+        tokens: u64,
+        is_read_heavy: bool,
+        is_context_heavy: bool,
+        is_repeated_loop: bool,
+    ) -> TurnAnalysis {
+        TurnAnalysis {
+            session_id: session_id.to_string(),
+            turn_number,
+            tokens,
+            signals: Vec::new(),
+            tool_summary: "(no tools)".to_string(),
+            cache_read_pct: if is_context_heavy { 90 } else { 10 },
+            read_count: if is_read_heavy { 5 } else { 0 },
+            edit_count: if is_read_heavy { 0 } else { 1 },
+            repeated_commands: if is_repeated_loop {
+                vec![("cargo test".to_string(), 3)]
+            } else {
+                Vec::new()
+            },
+            is_expensive: tokens >= 100_000,
+            is_read_heavy,
+            is_context_heavy,
+            is_repeated_loop,
+        }
+    }
+
+    #[test]
+    fn concentration_metrics_capture_skew() {
+        let analyses = vec![
+            session("s1", 10_000_000, 95, 40.0),
+            session("s2", 3_000_000, 92, 12.0),
+            session("s3", 1_000_000, 20, 3.0),
+            session("s4", 100_000, 10, 0.2),
+        ];
+        let turns = vec![
+            turn("s1", 1, 4_000_000, false, true, false),
+            turn("s1", 2, 2_000_000, true, false, false),
+            turn("s2", 1, 1_000_000, false, true, false),
+            turn("s3", 1, 500_000, false, false, true),
+            turn("s4", 1, 100_000, false, false, false),
+        ];
+
+        let metrics = compute_concentration_metrics(&analyses, &turns, 14_100_000);
+        assert_eq!(metrics.top_3_sessions_pct, 99);
+        assert_eq!(metrics.top_5_turns_pct, 53);
+        assert_eq!(metrics.median_session_tokens, 2_000_000);
+        assert_eq!(metrics.max_session_tokens, 10_000_000);
+        assert_eq!(metrics.median_turn_tokens, 1_000_000);
+        assert_eq!(metrics.max_turn_tokens, 4_000_000);
+        assert_eq!(metrics.top_3_sessions_cost_pct, Some(99));
+    }
+
+    #[test]
+    fn cost_drivers_are_ranked_by_token_impact() {
+        let analyses = vec![
+            session("ctx-1", 7_000_000, 95, 30.0),
+            session("ctx-2", 3_000_000, 91, 12.0),
+            session("explore", 1_000_000, 20, 3.0),
+        ];
+        let turns = vec![
+            turn("ctx-1", 1, 3_000_000, false, true, false),
+            turn("explore", 1, 1_500_000, true, false, false),
+            turn("loop", 2, 600_000, false, false, true),
+        ];
+
+        let patterns = PatternCounts {
+            sessions_analyzed: 5,
+            context_heavy_sessions: 2,
+            sessions_with_idle_gaps: 0,
+            sessions_with_repeats: 2,
+            sessions_bash_heavy: 0,
+            total_turns_analyzed: 0,
+            expensive_turns: 3,
+            expensive_bash_heavy: 0,
+            expensive_read_heavy: 1,
+            expensive_edit_heavy: 0,
+            expensive_context_heavy: 2,
+            read_heavy_turns: 1,
+            context_heavy_session_tokens: 10_000_000,
+            read_heavy_turn_tokens: 1_500_000,
+            repeated_loop_turn_tokens: 600_000,
+            repeated_commands: HashMap::from([
+                ("cargo test".to_string(), 2),
+                ("cargo build".to_string(), 2),
+            ]),
+            avg_cache_read_pct: 350.0,
+        };
+
+        let drivers = rank_cost_drivers(&analyses, &turns, 12_000_000, &patterns);
+        assert_eq!(drivers[0].title, "Context-heavy sessions");
+        assert_eq!(drivers[1].title, "Exploration-heavy turns");
+        assert_eq!(drivers[2].title, "Repeated validation loops");
+    }
 }
