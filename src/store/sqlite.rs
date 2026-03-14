@@ -214,54 +214,66 @@ impl SqliteStore {
         Ok(rows)
     }
 
-    pub fn summary(&self) -> Result<Summary> {
-        let total_sessions: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-        let running_sessions: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE status = 'running'",
-            [],
+    pub fn summary(&self, since: Option<DateTime<Utc>>) -> Result<Summary> {
+        // Use a sentinel so every query gets a uniform WHERE clause
+        let since_str = since
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| "1970-01-01T00:00:00+00:00".to_string());
+
+        let total_sessions: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE started_at >= ?1",
+            params![since_str],
             |r| r.get(0),
         )?;
-        let total_events: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        let running_sessions: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE status = 'running' AND started_at >= ?1",
+            params![since_str],
+            |r| r.get(0),
+        )?;
+        let total_events: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE timestamp >= ?1",
+            params![since_str],
+            |r| r.get(0),
+        )?;
         let total_tool_calls: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE event_type IN ('PreToolUse', 'PostToolUse')",
-            [],
+            "SELECT COUNT(*) FROM events
+             WHERE event_type IN ('PreToolUse', 'PostToolUse') AND timestamp >= ?1",
+            params![since_str],
             |r| r.get(0),
         )?;
 
         let mut stmt = self.conn.prepare(
             "SELECT cwd, COUNT(*) as cnt FROM events
-             WHERE cwd IS NOT NULL
+             WHERE cwd IS NOT NULL AND timestamp >= ?1
              GROUP BY cwd ORDER BY cnt DESC LIMIT 5",
         )?;
         let top_repos = stmt
-            .query_map([], |row| {
+            .query_map(params![since_str], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut stmt = self.conn.prepare(
             "SELECT tool_name, COUNT(*) as cnt FROM events
-             WHERE tool_name IS NOT NULL
+             WHERE tool_name IS NOT NULL AND timestamp >= ?1
              GROUP BY tool_name ORDER BY cnt DESC LIMIT 10",
         )?;
         let top_tools = stmt
-            .query_map([], |row| {
+            .query_map(params![since_str], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id, s.repo_path,
-                    (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) as cnt
+                    (SELECT COUNT(*) FROM events e
+                     WHERE e.session_id = s.session_id AND e.timestamp >= ?1) as cnt
              FROM sessions s
+             WHERE s.started_at >= ?1
              ORDER BY cnt DESC LIMIT 5",
         )?;
         let most_active = stmt
-            .query_map([], |row| {
+            .query_map(params![since_str], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
@@ -272,10 +284,10 @@ impl SqliteStore {
 
         let mut stmt = self.conn.prepare(
             "SELECT session_id, transcript_path FROM sessions
-             WHERE transcript_path IS NOT NULL",
+             WHERE transcript_path IS NOT NULL AND started_at >= ?1",
         )?;
         let transcript_paths = stmt
-            .query_map([], |row| {
+            .query_map(params![since_str], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
