@@ -10,14 +10,17 @@ use crate::tui::render::shared::*;
 use crate::tui::state::{ActiveSection, AppState};
 
 pub(crate) fn draw(frame: &mut Frame, state: &AppState) {
+    let rec_count = state.report.recommendations.len().min(6) as u16;
+    let rec_height = if rec_count == 0 { 3 } else { 2 + rec_count * 3 };
+
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),  // header
-            Constraint::Length(3),  // headline metrics
-            Constraint::Min(6),    // hotspots table (takes remaining space)
-            Constraint::Length(2 + state.report.recommendations.len().min(6) as u16 * 2 + 1), // recommendations
-            Constraint::Length(1),  // footer
+            Constraint::Length(2),        // header + blank line
+            Constraint::Length(3),        // headline metrics
+            Constraint::Min(10),         // hotspots table (gets remaining, but capped by content)
+            Constraint::Length(rec_height), // recommendations
+            Constraint::Length(1),        // footer
         ])
         .split(frame.area());
 
@@ -33,27 +36,41 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
         .report
         .since
         .map(|since| format!("since {}", since.format("%Y-%m-%d %H:%M UTC")))
-        .unwrap_or_else(|| "all recorded sessions".to_string());
+        .unwrap_or_else(|| "all sessions".to_string());
 
-    let line = Line::from(vec![
+    // Left side: branding + info
+    let left = Line::from(vec![
         Span::styled(
             "agentops",
             Style::default()
                 .fg(palette::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  "),
         Span::styled(
-            format!("{} · {} tracked", range, state.report.headline.total_sessions),
+            format!(" {} · {} tracked", range, state.report.headline.total_sessions),
             Style::default().fg(palette::MUTED),
         ),
-        Span::raw("  "),
+    ]);
+
+    // Right side: filter/sort chips
+    let right_text = format!(
+        "filter:{} · sort:{}",
+        state.filter.label(),
+        state.sort.label(),
+    );
+    let right = Line::from(vec![
         chip("filter", state.filter.label(), palette::CAUTION),
-        Span::raw(" "),
+        Span::styled(" · ", Style::default().fg(palette::MUTED)),
         chip("sort", state.sort.label(), palette::BASH),
     ]);
 
-    frame.render_widget(Paragraph::new(line), area);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(1), Constraint::Length(right_text.len() as u16 + 2)])
+        .split(area);
+
+    frame.render_widget(Paragraph::new(left), cols[0]);
+    frame.render_widget(Paragraph::new(right).alignment(Alignment::Right), cols[1]);
 }
 
 fn render_headline(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -70,30 +87,30 @@ fn render_headline(frame: &mut Frame, area: Rect, state: &AppState) {
         .unwrap_or("No dominant driver");
 
     let labels = Line::from(vec![
-        Span::styled(format!("{:<11}", "SESSIONS"), label_style()),
-        Span::styled(format!("{:<11}", "TOKENS"), label_style()),
-        Span::styled(format!("{:<13}", "EST. COST"), label_style()),
-        Span::styled(format!("{:<16}", "TOP 3"), label_style()),
+        Span::styled(format!("{:<14}", "SESSIONS"), label_style()),
+        Span::styled(format!("{:<14}", "TOKENS"), label_style()),
+        Span::styled(format!("{:<16}", "EST. COST"), label_style()),
+        Span::styled(format!("{:<20}", "TOP 3"), label_style()),
         Span::styled("MAIN DRIVER", label_style()),
     ]);
     let values = Line::from(vec![
         Span::styled(
-            format!("{:<11}", state.report.headline.total_sessions),
+            format!("{:<14}", state.report.headline.total_sessions),
             primary_metric_style(),
         ),
         Span::styled(
-            format!("{:<11}", fmt::tokens(state.report.headline.grand_total)),
+            format!("{:<14}", fmt::tokens(state.report.headline.grand_total)),
             primary_metric_style(),
         ),
         Span::styled(
-            format!("{:<13}", cost_value),
+            format!("{:<16}", cost_value),
             Style::default()
                 .fg(palette::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(
-                "{:<16}",
+                "{:<20}",
                 format!("{}% of spend", state.report.concentration.top_3_sessions_pct)
             ),
             Style::default()
@@ -114,7 +131,11 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(
             "HOTSPOTS",
             Style::default()
-                .fg(if is_active { palette::ACCENT } else { palette::MUTED })
+                .fg(if is_active {
+                    palette::ACCENT
+                } else {
+                    palette::MUTED
+                })
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -124,15 +145,34 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
     ]);
 
     let col_header = Line::from(vec![
-        Span::styled(format!("{:<4}", "#"), Style::default().fg(palette::SECONDARY_TEXT)),
-        Span::styled(format!("{:<10}", "SESSION"), Style::default().fg(palette::SECONDARY_TEXT)),
-        Span::styled(format!("{:>8}", "COST"), Style::default().fg(palette::SECONDARY_TEXT)),
-        Span::styled(format!("{:>8}", "TOKENS"), Style::default().fg(palette::SECONDARY_TEXT)),
-        Span::styled(format!("{:>6}", "CACHE"), Style::default().fg(palette::SECONDARY_TEXT)),
-        Span::styled("  FLAGS", Style::default().fg(palette::SECONDARY_TEXT)),
+        Span::styled(
+            format!("{:<6}", "#"),
+            Style::default().fg(palette::SECONDARY_TEXT),
+        ),
+        Span::styled(
+            format!("{:<14}", "SESSION"),
+            Style::default().fg(palette::SECONDARY_TEXT),
+        ),
+        Span::styled(
+            format!("{:>12}", "COST"),
+            Style::default().fg(palette::SECONDARY_TEXT),
+        ),
+        Span::styled(
+            format!("{:>12}", "TOKENS"),
+            Style::default().fg(palette::SECONDARY_TEXT),
+        ),
+        Span::styled(
+            format!("{:>10}", "CACHE"),
+            Style::default().fg(palette::SECONDARY_TEXT),
+        ),
+        Span::styled(
+            "    FLAGS",
+            Style::default().fg(palette::SECONDARY_TEXT),
+        ),
     ]);
 
-    let available_rows = area.height.saturating_sub(3) as usize;
+    // Reserve lines for: header, blank, col_header, footer indicator = 4
+    let available_rows = area.height.saturating_sub(4) as usize;
     let max_tokens = state.max_visible_tokens();
     let visible = state.visible_sessions();
     let total = visible.len();
@@ -169,15 +209,17 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
     let inner_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(1), // section header
+            Constraint::Length(1), // blank line
+            Constraint::Length(1), // column headers
+            Constraint::Min(1),   // list
+            Constraint::Length(1), // footer indicator
         ])
         .split(area);
 
     frame.render_widget(Paragraph::new(header_line), inner_layout[0]);
-    frame.render_widget(Paragraph::new(col_header), inner_layout[1]);
+    // inner_layout[1] is the blank separator line
+    frame.render_widget(Paragraph::new(col_header), inner_layout[2]);
 
     let highlight_style = if is_active {
         Style::default()
@@ -196,11 +238,11 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
         let selected_in_window = selected.saturating_sub(start);
         list_state.select(Some(selected_in_window));
     }
-    frame.render_stateful_widget(list, inner_layout[2], &mut list_state);
+    frame.render_stateful_widget(list, inner_layout[3], &mut list_state);
 
     frame.render_widget(
         Paragraph::new(footer_indicator).alignment(Alignment::Center),
-        inner_layout[3],
+        inner_layout[4],
     );
 }
 
@@ -231,25 +273,37 @@ fn hotspot_row(
         Style::default().fg(palette::DIM)
     };
 
-    let bar_width = terminal_width.saturating_sub(60).clamp(8, 28) as usize;
-    let bar_color = if rank <= 3 { palette::WARNING } else { palette::ACCENT };
+    // Fixed columns: rank(6) + session(14) + cost(12) + tokens(12) + cache(10) + gap(4) = 58
+    // Flags ~25 max, gap(4), then bar gets the rest
+    let bar_width = terminal_width.saturating_sub(90).clamp(15, 50) as usize;
+    let bar_color = if rank <= 3 {
+        palette::WARNING
+    } else {
+        palette::ACCENT
+    };
 
     let mut spans = vec![
-        Span::styled(format!("{:>3} ", rank), rank_style),
-        Span::styled(format!("{:<10}", clip_right(&session.session_id, 8)), text_style),
-        Span::styled(format!("{:>8}", clip_right(&cost, 8)), Style::default().fg(palette::DIM)),
+        Span::styled(format!("{:>4}  ", rank), rank_style),
         Span::styled(
-            format!("{:>8}", clip_right(&fmt::tokens(session.total_tokens), 7)),
+            format!("{:<14}", clip_right(&session.session_id, 12)),
+            text_style,
+        ),
+        Span::styled(
+            format!("{:>12}", clip_right(&cost, 10)),
             Style::default().fg(palette::DIM),
         ),
         Span::styled(
-            format!("{:>5}%", session.cache_read_pct),
+            format!("{:>12}", clip_right(&fmt::tokens(session.total_tokens), 10)),
+            Style::default().fg(palette::DIM),
+        ),
+        Span::styled(
+            format!("{:>8}%", session.cache_read_pct),
             Style::default().fg(cache_tone(session.cache_read_pct)),
         ),
-        Span::raw("  "),
+        Span::raw("    "),
     ];
     spans.extend(flag_badges(session.flags));
-    spans.push(Span::raw("  "));
+    spans.push(Span::raw("    "));
     spans.push(Span::styled(
         meter(session.total_tokens, max_tokens, bar_width),
         Style::default().fg(bar_color),
@@ -265,7 +319,11 @@ fn render_recommendations(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(
             "RECOMMENDATIONS",
             Style::default()
-                .fg(if is_active { palette::ACCENT } else { palette::MUTED })
+                .fg(if is_active {
+                    palette::ACCENT
+                } else {
+                    palette::MUTED
+                })
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -298,7 +356,7 @@ fn render_recommendations(frame: &mut Frame, area: Rect, state: &AppState) {
             ListItem::new(vec![
                 Line::from(vec![
                     priority_badge(rec.priority),
-                    Span::raw(" "),
+                    Span::raw("  "),
                     Span::styled(
                         rec.snippet_title.clone(),
                         Style::default()
@@ -307,12 +365,16 @@ fn render_recommendations(frame: &mut Frame, area: Rect, state: &AppState) {
                     ),
                 ]),
                 Line::from(vec![
-                    Span::raw("       "),
+                    Span::raw("         "),
                     Span::styled(
-                        clip_right(&rec.evidence, inner_layout[1].width.saturating_sub(9) as usize),
+                        clip_right(
+                            &rec.evidence,
+                            inner_layout[1].width.saturating_sub(11) as usize,
+                        ),
                         Style::default().fg(palette::SECONDARY_TEXT),
                     ),
                 ]),
+                Line::default(), // blank line between items
             ])
         })
         .collect();
@@ -337,15 +399,15 @@ fn render_recommendations(frame: &mut Frame, area: Rect, state: &AppState) {
 fn render_footer(frame: &mut Frame, area: Rect, _state: &AppState) {
     let line = Line::from(vec![
         hotkey("j/k"),
-        Span::styled(" move  ", Style::default().fg(palette::MUTED)),
+        Span::styled(" move    ", Style::default().fg(palette::MUTED)),
         hotkey("Enter"),
-        Span::styled(" inspect  ", Style::default().fg(palette::MUTED)),
+        Span::styled(" inspect    ", Style::default().fg(palette::MUTED)),
         hotkey("Tab"),
-        Span::styled(" section  ", Style::default().fg(palette::MUTED)),
+        Span::styled(" section    ", Style::default().fg(palette::MUTED)),
         hotkey("f"),
-        Span::styled(" filter  ", Style::default().fg(palette::MUTED)),
+        Span::styled(" filter    ", Style::default().fg(palette::MUTED)),
         hotkey("s"),
-        Span::styled(" sort  ", Style::default().fg(palette::MUTED)),
+        Span::styled(" sort    ", Style::default().fg(palette::MUTED)),
         hotkey("q"),
         Span::styled(" quit", Style::default().fg(palette::MUTED)),
     ]);
