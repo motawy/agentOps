@@ -4,9 +4,12 @@ pub(crate) mod session;
 pub(crate) mod shared;
 
 use ratatui::Frame;
-use crate::tui::state::AppState;
+use crate::tui::state::{AppState, View};
 
 pub(crate) fn draw(frame: &mut Frame, state: &AppState) {
-    // Temporary: will be replaced with View dispatch in Task 5
-    overview::draw(frame, state);
+    match state.view {
+        View::Overview => overview::draw(frame, state),
+        View::SessionDetail(idx) => session::draw(frame, state, idx),
+        View::RecommendationDetail(idx) => recommend::draw(frame, state, idx),
+    }
 }

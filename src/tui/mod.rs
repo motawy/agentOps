@@ -15,11 +15,12 @@ use std::time::Duration;
 
 use crate::cli::summary;
 use crate::store::SqliteStore;
-use state::{ActivePane, AppState};
+use state::{AppState, View};
 
 pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>) -> Result<()> {
     let report = summary::build_report(store, since)?;
     let mut state = AppState::new(report);
+    let mut pending_snippet: Option<String> = None;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -27,11 +28,16 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_app(&mut terminal, &mut state);
+    let result = run_app(&mut terminal, &mut state, &mut pending_snippet);
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
+
+    // Print pending snippet to stderr if clipboard copy failed
+    if let Some(snippet) = pending_snippet {
+        eprintln!("\n--- CLAUDE.md snippet (clipboard copy failed) ---\n{}\n---", snippet);
+    }
 
     result
 }
@@ -39,6 +45,7 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>) -> Result<()> {
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     state: &mut AppState,
+    pending_snippet: &mut Option<String>,
 ) -> Result<()> {
     loop {
         terminal.draw(|frame| render::draw(frame, state))?;
@@ -54,16 +61,47 @@ fn run_app(
             continue;
         }
 
-        match key.code {
-            KeyCode::Char('q') => return Ok(()),
-            KeyCode::Tab => state.next_pane(),
-            KeyCode::Char('j') | KeyCode::Down => state.next(),
-            KeyCode::Char('k') | KeyCode::Up => state.previous(),
-            KeyCode::Char('f') => state.cycle_filter(),
-            KeyCode::Char('s') => state.cycle_sort(),
-            KeyCode::Char('h') => state.active_pane = ActivePane::Hotspots,
-            KeyCode::Char('l') => state.active_pane = ActivePane::Recommendations,
-            _ => {}
+        match &state.view {
+            View::Overview => match key.code {
+                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Tab => state.toggle_section(),
+                KeyCode::Char('j') | KeyCode::Down => state.next(),
+                KeyCode::Char('k') | KeyCode::Up => state.previous(),
+                KeyCode::Char('f') => state.cycle_filter(),
+                KeyCode::Char('s') => state.cycle_sort(),
+                KeyCode::Enter => state.enter_detail(),
+                _ => {}
+            },
+            View::SessionDetail(_) => match key.code {
+                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Esc => state.exit_detail(),
+                KeyCode::Char('j') | KeyCode::Down => {
+                    state.turn_scroll_offset = state.turn_scroll_offset.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    state.turn_scroll_offset = state.turn_scroll_offset.saturating_sub(1);
+                }
+                _ => {}
+            },
+            View::RecommendationDetail(idx) => match key.code {
+                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Esc => state.exit_detail(),
+                KeyCode::Char('j') | KeyCode::Down => {
+                    state.rec_scroll_offset = state.rec_scroll_offset.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    state.rec_scroll_offset = state.rec_scroll_offset.saturating_sub(1);
+                }
+                KeyCode::Char('y') => {
+                    if let Some(rec) = state.report.recommendations.get(*idx) {
+                        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(rec.snippet_body.clone())) {
+                            Ok(_) => { *pending_snippet = None; }
+                            Err(_) => { *pending_snippet = Some(rec.snippet_body.clone()); }
+                        }
+                    }
+                }
+                _ => {}
+            },
         }
     }
 }
