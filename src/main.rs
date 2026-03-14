@@ -6,6 +6,7 @@ mod models;
 mod pricing;
 mod store;
 mod transcript;
+mod tui;
 mod turns;
 
 use anyhow::Result;
@@ -69,6 +70,22 @@ enum Commands {
         month: bool,
     },
 
+    /// Interactive terminal UI
+    Tui {
+        /// Only include sessions since this date (YYYY-MM-DD)
+        #[arg(long)]
+        since: Option<String>,
+        /// Shorthand for --since today
+        #[arg(long)]
+        today: bool,
+        /// Shorthand for --since 7 days ago
+        #[arg(long)]
+        week: bool,
+        /// Shorthand for --since 30 days ago
+        #[arg(long, name = "month")]
+        month: bool,
+    },
+
     /// Ingest a hook event from stdin
     Ingest {
         /// Hook event type (SessionStart, PreToolUse, PostToolUse, etc.)
@@ -99,7 +116,13 @@ fn main() -> Result<()> {
             month,
         } => {
             let since_dt = if today {
-                Some(Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc())
+                Some(
+                    Utc::now()
+                        .date_naive()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap()
+                        .and_utc(),
+                )
             } else if week {
                 Some(Utc::now() - Duration::days(7))
             } else if month {
@@ -117,6 +140,38 @@ fn main() -> Result<()> {
                 None
             };
             cli::summary::run(&store, since_dt, json, explain, emit_claude_md)
+        }
+        Commands::Tui {
+            since,
+            today,
+            week,
+            month,
+        } => {
+            let since_dt = if today {
+                Some(
+                    Utc::now()
+                        .date_naive()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap()
+                        .and_utc(),
+                )
+            } else if week {
+                Some(Utc::now() - Duration::days(7))
+            } else if month {
+                Some(Utc::now() - Duration::days(30))
+            } else if let Some(ref s) = since {
+                Some(
+                    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                        .map(|d| d.and_hms_opt(0, 0, 0).unwrap().and_utc())
+                        .unwrap_or_else(|_| {
+                            eprintln!("Invalid date format: {s} (expected YYYY-MM-DD)");
+                            std::process::exit(1);
+                        }),
+                )
+            } else {
+                None
+            };
+            tui::run(&store, since_dt)
         }
         Commands::Ingest { hook_type } => ingest::hook::run(&store, &hook_type),
     }
