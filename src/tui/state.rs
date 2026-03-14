@@ -1,22 +1,6 @@
 use crate::analysis::recommendations::Recommendation;
 use crate::cli::summary::{SessionAnalysis, SessionFlags, SummaryReport};
 
-// TODO: remove after mod.rs migration (Task 5)
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActivePane {
-    Hotspots,
-    Recommendations,
-}
-
-impl ActivePane {
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Hotspots => Self::Recommendations,
-            Self::Recommendations => Self::Hotspots,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Overview,
@@ -107,9 +91,6 @@ impl SessionSort {
 
 pub(crate) struct AppState {
     pub(crate) report: SummaryReport,
-    // TODO: remove after mod.rs/render.rs migration (Task 5)
-    pub(crate) active_pane: ActivePane,
-    // New state model fields
     pub(crate) view: View,
     pub(crate) active_section: ActiveSection,
     pub(crate) turn_scroll_offset: usize,
@@ -125,7 +106,6 @@ impl AppState {
     pub(crate) fn new(report: SummaryReport) -> Self {
         let mut state = Self {
             report,
-            active_pane: ActivePane::Hotspots,
             view: View::Overview,
             active_section: ActiveSection::Hotspots,
             turn_scroll_offset: 0,
@@ -138,12 +118,6 @@ impl AppState {
         };
         state.refresh_sessions();
         state
-    }
-
-    // TODO: remove after mod.rs migration (Task 5)
-    pub(crate) fn next_pane(&mut self) {
-        self.active_pane = self.active_pane.next();
-        self.toggle_section();
     }
 
     pub(crate) fn toggle_section(&mut self) {

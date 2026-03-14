@@ -1,7 +1,7 @@
-use ratatui::layout::Rect;
+#![allow(dead_code)]
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders};
 
 use crate::analysis::recommendations::Priority;
 use crate::cli::summary::SessionFlags;
