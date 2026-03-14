@@ -18,3 +18,6 @@
 # Local agentops data (runtime, not source)
 *.db
 hook-debug.log
+
+# Superpowers brainstorm mockups
+.superpowers/
