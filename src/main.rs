@@ -48,6 +48,9 @@ enum Commands {
         /// Output as JSON
         #[arg(long)]
         json: bool,
+        /// Ask Claude to interpret patterns and suggest optimizations
+        #[arg(long)]
+        explain: bool,
         /// Only include sessions since this date (YYYY-MM-DD)
         #[arg(long)]
         since: Option<String>,
@@ -84,6 +87,7 @@ fn main() -> Result<()> {
         } => cli::inspect::run(&store, &session_id, raw, json),
         Commands::Summary {
             json,
+            explain,
             since,
             today,
             week,
@@ -107,7 +111,7 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            cli::summary::run(&store, since_dt, json)
+            cli::summary::run(&store, since_dt, json, explain)
         }
         Commands::Ingest { hook_type } => ingest::hook::run(&store, &hook_type),
     }

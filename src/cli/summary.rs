@@ -46,7 +46,7 @@ struct PatternCounts {
     avg_cache_read_pct: f64, // running sum, divided at render time
 }
 
-pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool) -> Result<()> {
+pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explain: bool) -> Result<()> {
     let s = store.summary(since)?;
 
     let pricing_config = pricing::load().ok();
@@ -413,6 +413,21 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool) -> Res
     // -- cross-session patterns & suggestions --
     render_patterns(&patterns);
 
+    // -- AI explanation --
+    if explain {
+        let payload = build_explain_payload(
+            &all_turns,
+            total_input,
+            total_output,
+            total_cache_create,
+            total_cache_read,
+            sessions_with_tokens,
+            &patterns,
+            since,
+        );
+        run_explain(&payload);
+    }
+
     // -- disclaimer --
     if pricing_config.is_some() && total_est_cost > 0.0 {
         println!();
@@ -602,6 +617,207 @@ fn generate_suggestions(p: &PatternCounts) -> Vec<String> {
 
     suggestions
 }
+
+// -- AI explanation via `claude -p` --
+
+const EXPLAIN_TIMEOUT_SECS: u64 = 15;
+
+const EXPLAIN_SYSTEM_PROMPT: &str = "\
+Analyze Claude Code usage metrics. 1-4 bullets, each with:
+  Pattern: <observed fact with numbers>
+  Why: <why it may matter>
+  Try: <one action>
+Plain text only. No markdown/bold. Hedged language only (may, likely, worth trying). \
+Do not repeat already_suggested items. Cite only payload facts. Under 150 words.";
+
+#[allow(clippy::too_many_arguments)]
+fn build_explain_payload(
+    all_turns: &[(String, usize, u64, Vec<String>, String)],
+    total_input: u64,
+    total_output: u64,
+    total_cache_create: u64,
+    total_cache_read: u64,
+    sessions_with_tokens: u64,
+    patterns: &PatternCounts,
+    since: Option<DateTime<Utc>>,
+) -> serde_json::Value {
+    let n = patterns.sessions_analyzed;
+
+    let period = since
+        .map(|dt| format!("since {}", dt.format("%Y-%m-%d")))
+        .unwrap_or_else(|| "all time".to_string());
+
+    let fmt_ratio = |count: u64| format!("{count}/{n}");
+
+    let biggest_turns_json: Vec<serde_json::Value> = all_turns
+        .iter()
+        .take(3)
+        .map(|(sid, num, tokens, signals, tools)| {
+            let id_short = &sid[..sid.len().min(8)];
+            json!({
+                "session": id_short,
+                "turn": num,
+                "tokens": tokens,
+                "signals": signals,
+                "tools": tools,
+            })
+        })
+        .collect();
+
+    let mut top_repeated: Vec<(&String, &u64)> = patterns
+        .repeated_commands
+        .iter()
+        .filter(|(_, c)| **c >= 2)
+        .collect();
+    top_repeated.sort_by(|a, b| b.1.cmp(a.1));
+    let repeated_json: Vec<serde_json::Value> = top_repeated
+        .iter()
+        .take(3)
+        .map(|(cmd, count)| json!({"command": cmd, "sessions": count}))
+        .collect();
+
+    let suggestions = generate_suggestions(patterns);
+
+    let avg_cache = if n > 0 {
+        (patterns.avg_cache_read_pct / n as f64) as u64
+    } else {
+        0
+    };
+
+    let grand_total = total_input + total_output + total_cache_create + total_cache_read;
+    let cache_read_pct = if grand_total > 0 {
+        (total_cache_read as f64 / grand_total as f64 * 100.0) as u64
+    } else {
+        0
+    };
+
+    json!({
+        "period": period,
+        "sessions": sessions_with_tokens,
+        "total_tokens": grand_total,
+        "cache_read_pct": cache_read_pct,
+        "patterns": {
+            "context_heavy": fmt_ratio(patterns.context_heavy_sessions),
+            "bash_heavy": fmt_ratio(patterns.sessions_bash_heavy),
+            "repeats": fmt_ratio(patterns.sessions_with_repeats),
+            "idle_gaps": fmt_ratio(patterns.sessions_with_idle_gaps),
+            "avg_cache_read_pct": avg_cache,
+            "expensive_turns": patterns.expensive_turns,
+            "read_heavy_turns": patterns.read_heavy_turns,
+        },
+        "top_repeated_commands": repeated_json,
+        "biggest_turns": biggest_turns_json,
+        "already_suggested": suggestions,
+    })
+}
+
+fn run_explain(payload: &serde_json::Value) {
+    use std::io::Write;
+
+    let prompt = format!(
+        "Metrics:\n{}",
+        serde_json::to_string(payload).unwrap_or_default()
+    );
+
+    // Show loading indicator before spawning
+    print!("\nAI analysis: generating...");
+    let _ = std::io::stdout().flush();
+
+    let mut child = match std::process::Command::new("claude")
+        .arg("-p")
+        .arg("--model")
+        .arg("sonnet")
+        .arg("--system-prompt")
+        .arg(EXPLAIN_SYSTEM_PROMPT)
+        .arg("--tools")
+        .arg("")
+        .arg("--disable-slash-commands")
+        .arg("--setting-sources")
+        .arg("")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_SSE_PORT")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            clear_loading_line();
+            eprintln!("AI analysis unavailable: failed to launch `claude`: {e}");
+            return;
+        }
+    };
+
+    // Write prompt to stdin, then close to signal EOF
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+
+    // Save pid before moving child into the wait thread.
+    // wait_with_output() drains stdout+stderr concurrently, which avoids
+    // the pipe-buffer deadlock that a try_wait() poll loop would hit.
+    let child_pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+
+    let timeout = std::time::Duration::from_secs(EXPLAIN_TIMEOUT_SECS);
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => {
+            clear_loading_line();
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stderr = stderr.trim();
+                eprint!("AI analysis unavailable: `claude` exited with {}", output.status);
+                if !stderr.is_empty() {
+                    eprintln!(" ({stderr})");
+                } else {
+                    eprintln!();
+                }
+                return;
+            }
+
+            let text = String::from_utf8_lossy(&output.stdout);
+            let text = text.trim();
+            if text.is_empty() {
+                eprintln!("AI analysis unavailable: empty response");
+                return;
+            }
+
+            println!("AI analysis:");
+            for line in text.lines() {
+                println!("  {line}");
+            }
+        }
+        Ok(Err(e)) => {
+            clear_loading_line();
+            eprintln!("AI analysis unavailable: {e}");
+        }
+        Err(_) => {
+            // Timed out — kill via the saved pid
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &child_pid.to_string()])
+                .status();
+            clear_loading_line();
+            eprintln!(
+                "AI analysis unavailable: timed out after {EXPLAIN_TIMEOUT_SECS}s"
+            );
+        }
+    }
+}
+
+/// Clear the "generating..." loading line
+fn clear_loading_line() {
+    use std::io::Write;
+    // \r returns to start of line, \x1b[2K clears entire line
+    print!("\r\x1b[2K");
+    let _ = std::io::stdout().flush();
+}
+
 
 /// Normalize a bash command for cross-session comparison.
 /// Strips path prefixes and truncation markers to group equivalent commands.
