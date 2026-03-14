@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -22,6 +20,7 @@ pub(crate) mod palette {
     pub const SECONDARY_TEXT: Color = Color::DarkGray;
     pub const SELECT_BG: Color = Color::Cyan;
     pub const SELECT_TEXT: Color = Color::Black;
+    #[allow(dead_code)]
     pub const SUBTLE_BORDER: Color = Color::Gray;
     pub const TEXT: Color = Color::White;
     pub const WARNING: Color = Color::LightYellow;
@@ -157,6 +156,7 @@ pub(crate) fn cache_tone(cache_read_pct: u64) -> Color {
 
 // --- Section header ---
 
+#[allow(dead_code)]
 pub(crate) fn section_header(title: &str) -> Line<'static> {
     Line::from(Span::styled(
         title.to_uppercase(),

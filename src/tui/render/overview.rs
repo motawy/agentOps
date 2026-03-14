@@ -152,7 +152,7 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
         .map(|(row, idx)| {
             let rank = start + row + 1;
             let session = &state.report.sessions[*idx];
-            hotspot_row(session, rank, max_tokens, area.width, selected == start + row)
+            hotspot_row(session, rank, max_tokens, area.width)
         })
         .collect();
 
@@ -209,7 +209,6 @@ fn hotspot_row(
     rank: usize,
     max_tokens: u64,
     terminal_width: u16,
-    _is_selected: bool,
 ) -> ListItem<'static> {
     let cost = if session.est_cost > 0.0 {
         fmt::cost(session.est_cost)

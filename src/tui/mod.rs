@@ -75,23 +75,15 @@ fn run_app(
             View::SessionDetail(_) => match key.code {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Esc => state.exit_detail(),
-                KeyCode::Char('j') | KeyCode::Down => {
-                    state.turn_scroll_offset = state.turn_scroll_offset.saturating_add(1);
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    state.turn_scroll_offset = state.turn_scroll_offset.saturating_sub(1);
-                }
+                KeyCode::Char('j') | KeyCode::Down => state.scroll_turns_down(),
+                KeyCode::Char('k') | KeyCode::Up => state.scroll_turns_up(),
                 _ => {}
             },
             View::RecommendationDetail(idx) => match key.code {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Esc => state.exit_detail(),
-                KeyCode::Char('j') | KeyCode::Down => {
-                    state.rec_scroll_offset = state.rec_scroll_offset.saturating_add(1);
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    state.rec_scroll_offset = state.rec_scroll_offset.saturating_sub(1);
-                }
+                KeyCode::Char('j') | KeyCode::Down => state.scroll_recs_down(),
+                KeyCode::Char('k') | KeyCode::Up => state.scroll_recs_up(),
                 KeyCode::Char('y') => {
                     if let Some(rec) = state.report.recommendations.get(*idx) {
                         match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(rec.snippet_body.clone())) {

@@ -183,6 +183,28 @@ impl AppState {
         self.view = View::Overview;
     }
 
+    pub(crate) fn scroll_turns_down(&mut self) {
+        if let View::SessionDetail(idx) = self.view {
+            let max = self.session_turns(idx).len().saturating_sub(1);
+            self.turn_scroll_offset = self.turn_scroll_offset.saturating_add(1).min(max);
+        }
+    }
+
+    pub(crate) fn scroll_turns_up(&mut self) {
+        self.turn_scroll_offset = self.turn_scroll_offset.saturating_sub(1);
+    }
+
+    pub(crate) fn scroll_recs_down(&mut self) {
+        if let View::RecommendationDetail(idx) = self.view {
+            let max = self.contributing_sessions(idx).len().saturating_sub(1);
+            self.rec_scroll_offset = self.rec_scroll_offset.saturating_add(1).min(max);
+        }
+    }
+
+    pub(crate) fn scroll_recs_up(&mut self) {
+        self.rec_scroll_offset = self.rec_scroll_offset.saturating_sub(1);
+    }
+
     pub(crate) fn visible_sessions(&self) -> &[usize] {
         &self.visible_sessions
     }

@@ -4,6 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::cli::summary::TurnAnalysis;
 use crate::fmt;
 use crate::tui::render::shared::*;
 use crate::tui::state::AppState;
@@ -96,7 +97,7 @@ pub(crate) fn draw(frame: &mut Frame, state: &AppState, session_idx: usize) {
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(layout[2]);
 
-    render_turn_timeline(frame, columns[0], state, session_idx);
+    render_turn_timeline(frame, columns[0], state, &session_turns);
     render_session_sidebar(frame, columns[1], state, session_idx);
 
     // Footer
@@ -111,8 +112,7 @@ pub(crate) fn draw(frame: &mut Frame, state: &AppState, session_idx: usize) {
     frame.render_widget(Paragraph::new(footer).alignment(Alignment::Center), layout[3]);
 }
 
-fn render_turn_timeline(frame: &mut Frame, area: Rect, state: &AppState, session_idx: usize) {
-    let turns = state.session_turns(session_idx);
+fn render_turn_timeline(frame: &mut Frame, area: Rect, state: &AppState, turns: &[&TurnAnalysis]) {
     if turns.is_empty() {
         frame.render_widget(
             Paragraph::new("No turn data available.")
