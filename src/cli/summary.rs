@@ -4,6 +4,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::analysis::recommendations::{self, NotableTurn, PatternData, Recommendation};
 use crate::fmt;
 use crate::pricing;
 use crate::store::SqliteStore;
@@ -46,7 +47,13 @@ struct PatternCounts {
     avg_cache_read_pct: f64, // running sum, divided at render time
 }
 
-pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explain: bool) -> Result<()> {
+pub fn run(
+    store: &SqliteStore,
+    since: Option<DateTime<Utc>>,
+    json: bool,
+    explain: bool,
+    emit_claude_md: bool,
+) -> Result<()> {
     let s = store.summary(since)?;
 
     let pricing_config = pricing::load().ok();
@@ -63,6 +70,7 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
     let mut all_turns: Vec<(String, usize, u64, Vec<String>, String)> = Vec::new();
     let mut repo_tokens: HashMap<String, u64> = HashMap::new();
     let mut patterns = PatternCounts::default();
+    let mut notable_turns: Vec<NotableTurn> = Vec::new();
 
     for (session_id, tp) in &s.transcript_paths {
         if let Ok(analysis) = transcript::analyze(Path::new(tp)) {
@@ -158,12 +166,14 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
                 session_total_tools += turn_tools;
 
                 // Track repeated commands
+                let mut turn_repeated_commands: Vec<(String, usize)> = Vec::new();
                 for signal in &turn.signals {
-                    if let turns::Signal::RepeatedBash(cmd, _) = signal {
+                    if let turns::Signal::RepeatedBash(cmd, count) = signal {
                         session_has_repeats = true;
                         // Normalize command for cross-session counting
                         let normalized = normalize_command(cmd);
-                        *patterns.repeated_commands.entry(normalized).or_default() += 1;
+                        *patterns.repeated_commands.entry(normalized.clone()).or_default() += 1;
+                        turn_repeated_commands.push((normalized, *count));
                     }
                 }
 
@@ -181,15 +191,18 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
                 }
 
                 // Cache-heavy signal for individual turns
-                let is_turn_context_heavy = per_turn
+                let turn_cache_read_pct = per_turn
                     .get(i + offset)
                     .map(|tu| {
                         let tt = tu.total_tokens();
-                        tt > 0
-                            && (tu.cache_read_input_tokens as f64 / tt as f64 * 100.0) as u64
-                                >= 85
+                        if tt > 0 {
+                            (tu.cache_read_input_tokens as f64 / tt as f64 * 100.0) as u64
+                        } else {
+                            0
+                        }
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(0);
+                let is_turn_context_heavy = turn_cache_read_pct >= 85;
                 if is_turn_context_heavy {
                     signals.push("context-heavy".to_string());
                 }
@@ -216,6 +229,9 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
                     }
                 }
 
+                let turn_read = turn.tools.get("Read").copied().unwrap_or(0);
+                let turn_edit = turn.tools.get("Edit").copied().unwrap_or(0);
+
                 if turn
                     .signals
                     .iter()
@@ -233,6 +249,26 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
                     signals.clone(),
                     tool_summary.clone(),
                 ));
+
+                // Collect notable turns for recommendation evidence
+                let is_notable = is_expensive
+                    || (turn_read >= 3 && turn_edit == 0)
+                    || !turn_repeated_commands.is_empty()
+                    || is_turn_context_heavy;
+
+                if is_notable {
+                    notable_turns.push(NotableTurn {
+                        session_id: session_id.clone(),
+                        turn_number: turn.number,
+                        tokens: turn_tokens,
+                        reads: turn_read,
+                        edits: turn_edit,
+                        bash_count: turn_bash,
+                        cache_read_pct: turn_cache_read_pct,
+                        is_expensive,
+                        repeated_commands: turn_repeated_commands,
+                    });
+                }
 
                 if biggest_turn
                     .as_ref()
@@ -269,6 +305,37 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
     // Sort all turns by tokens
     all_turns.sort_by(|a, b| b.2.cmp(&a.2));
 
+    // -- build recommendations --
+    let mut top_repeated: Vec<(String, u64)> = patterns
+        .repeated_commands
+        .iter()
+        .filter(|(_, c)| **c >= 2)
+        .map(|(cmd, count)| (cmd.clone(), *count))
+        .collect();
+    top_repeated.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let pattern_data = PatternData {
+        sessions_analyzed: patterns.sessions_analyzed,
+        context_heavy_sessions: patterns.context_heavy_sessions,
+        sessions_with_repeats: patterns.sessions_with_repeats,
+        sessions_with_idle_gaps: patterns.sessions_with_idle_gaps,
+        expensive_turns: patterns.expensive_turns,
+        expensive_read_heavy: patterns.expensive_read_heavy,
+        expensive_context_heavy: patterns.expensive_context_heavy,
+        read_heavy_turns: patterns.read_heavy_turns,
+        avg_cache_read_pct: patterns.avg_cache_read_pct,
+        repeated_commands: top_repeated,
+        notable_turns,
+    };
+
+    let recs = recommendations::detect(&pattern_data);
+
+    // -- emit-claude-md: print only snippets and exit --
+    if emit_claude_md {
+        render_emit_claude_md(&recs);
+        return Ok(());
+    }
+
     if json {
         return render_json(
             &s,
@@ -282,6 +349,7 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
             total_est_cost,
             &repo_tokens,
             &patterns,
+            &recs,
         );
     }
 
@@ -410,8 +478,22 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
         }
     }
 
-    // -- cross-session patterns & suggestions --
+    // -- key findings --
+    let grand_total = total_input + total_output + total_cache_create + total_cache_read;
+    let findings = generate_key_findings(&analyses, grand_total, &patterns);
+    if !findings.is_empty() {
+        println!();
+        println!("Key findings:");
+        for f in &findings {
+            println!("  - {f}");
+        }
+    }
+
+    // -- observed patterns (metrics only) --
     render_patterns(&patterns);
+
+    // -- recommendations --
+    render_recommendations(&recs);
 
     // -- AI explanation --
     if explain {
@@ -424,6 +506,7 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
             sessions_with_tokens,
             &patterns,
             since,
+            &recs,
         );
         run_explain(&payload);
     }
@@ -435,6 +518,64 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool, explai
     }
 
     Ok(())
+}
+
+/// Generate key findings: high-level conclusions from the data.
+fn generate_key_findings(
+    analyses: &[SessionAnalysis],
+    grand_total: u64,
+    patterns: &PatternCounts,
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    let n = patterns.sessions_analyzed;
+    if n < 2 {
+        return findings;
+    }
+
+    // Token concentration
+    if analyses.len() >= 3 && grand_total > 0 {
+        let top_n = 3.min(analyses.len());
+        let top_tokens: u64 = analyses.iter().take(top_n).map(|a| a.total_tokens).sum();
+        let pct = (top_tokens as f64 / grand_total as f64 * 100.0) as u64;
+        if pct >= 70 {
+            findings.push(format!(
+                "{}% of tokens came from {} sessions.",
+                pct, top_n,
+            ));
+        }
+    }
+
+    // Dominant cost driver
+    let avg_cache = if n > 0 {
+        (patterns.avg_cache_read_pct / n as f64) as u64
+    } else {
+        0
+    };
+    if avg_cache >= 70 {
+        findings.push(format!(
+            "Context dominates cost: avg {}% of tokens are cache reads.",
+            avg_cache,
+        ));
+    }
+
+    // Expensive turn pattern
+    if patterns.expensive_turns >= 2 {
+        if patterns.expensive_read_heavy * 2 >= patterns.expensive_turns
+            && patterns.expensive_read_heavy >= 2
+        {
+            findings.push(
+                "Most expensive turns were read-heavy (exploration without edits).".to_string(),
+            );
+        } else if patterns.expensive_context_heavy * 2 >= patterns.expensive_turns
+            && patterns.expensive_context_heavy >= 2
+        {
+            findings.push(
+                "Most expensive turns were context-heavy (accumulated session state).".to_string(),
+            );
+        }
+    }
+
+    findings
 }
 
 fn render_patterns(p: &PatternCounts) {
@@ -449,7 +590,7 @@ fn render_patterns(p: &PatternCounts) {
 
     if p.context_heavy_sessions > 0 {
         lines.push(format!(
-            "{}/{n} sessions were context-heavy (≥80% cache read)",
+            "{}/{n} sessions were context-heavy (>=80% cache read)",
             p.context_heavy_sessions,
         ));
     }
@@ -467,7 +608,7 @@ fn render_patterns(p: &PatternCounts) {
     }
     if p.sessions_with_idle_gaps > 0 {
         lines.push(format!(
-            "{}/{n} sessions had idle gaps (≥10min between turns)",
+            "{}/{n} sessions had idle gaps (>=10min between turns)",
             p.sessions_with_idle_gaps,
         ));
     }
@@ -526,7 +667,7 @@ fn render_patterns(p: &PatternCounts) {
     }
 
     println!();
-    println!("Patterns across sessions:");
+    println!("Observed patterns:");
     for line in &lines {
         println!("  {line}");
     }
@@ -537,85 +678,50 @@ fn render_patterns(p: &PatternCounts) {
             println!("    {count}x  {cmd}");
         }
     }
+}
 
-    // -- optimization suggestions --
-    let suggestions = generate_suggestions(p);
-    if !suggestions.is_empty() {
+fn render_recommendations(recs: &[Recommendation]) {
+    if recs.is_empty() {
+        return;
+    }
+
+    println!();
+    println!("Recommendations:");
+
+    for (i, rec) in recs.iter().enumerate() {
         println!();
-        println!("Suggestions:");
-        for s in &suggestions {
-            println!("  - {s}");
+        println!("  #{} ({} priority)", i + 1, rec.priority);
+        println!();
+        println!("  Problem:");
+        println!("    {}", rec.rationale);
+        println!();
+        println!("  Evidence:");
+        for ev in &rec.evidence {
+            println!("    {ev}");
+        }
+        println!();
+        println!("  CLAUDE.md snippet ({}):", rec.snippet_title);
+        for line in rec.snippet_body.lines() {
+            println!("    {line}");
         }
     }
 }
 
-/// Generate suggestions based on cross-session patterns.
-/// Only emitted when a pattern appears in ≥2 sessions.
-fn generate_suggestions(p: &PatternCounts) -> Vec<String> {
-    let n = p.sessions_analyzed;
-    if n < 2 {
-        return Vec::new();
+fn render_emit_claude_md(recs: &[Recommendation]) {
+    if recs.is_empty() {
+        println!("No recommendations. Analyzed patterns did not trigger any playbooks.");
+        return;
     }
 
-    let mut suggestions: Vec<String> = Vec::new();
+    println!("Suggested additions to CLAUDE.md");
+    println!("--------------------------------");
 
-    // Context-heavy pattern: most sessions dominated by cache reads
-    if p.context_heavy_sessions >= 2 && p.context_heavy_sessions * 2 >= n {
-        suggestions.push(
-            "Most sessions are context-heavy (high cache read). \
-             Consider splitting long tasks into smaller sessions to reduce context accumulation."
-                .to_string(),
-        );
-    }
-
-    // Expensive turns that are read-heavy
-    if p.expensive_read_heavy >= 2 {
-        suggestions.push(
-            "Multiple expensive turns were read-heavy. \
-             Consider providing narrower file/module scope to reduce exploratory reads."
-                .to_string(),
-        );
-    }
-
-    // Expensive turns that are bash-heavy
-    if p.expensive_bash_heavy >= 2 {
-        suggestions.push(
-            "Multiple expensive turns were bash-heavy. \
-             Iterative shell commands accumulate context; consider batching or scripting repeated operations."
-                .to_string(),
-        );
-    }
-
-    // Repeated command loops across sessions
-    if p.sessions_with_repeats >= 2 {
-        suggestions.push(
-            "Repeated command loops appear across sessions. \
-             Recurring build/test cycles may indicate missing feedback; consider adding CLAUDE.md hints for common workflows."
-                .to_string(),
-        );
-    }
-
-    // Idle gaps across sessions
-    if p.sessions_with_idle_gaps >= 2 && p.sessions_with_idle_gaps * 2 >= n {
-        suggestions.push(
-            "Most sessions had idle gaps. \
-             Long pauses accumulate context on resume; consider starting a fresh session after extended breaks."
-                .to_string(),
-        );
-    }
-
-    // Expensive + context-heavy combination
-    if p.expensive_context_heavy >= 2 && p.expensive_turns > 0 {
-        let pct = (p.expensive_context_heavy as f64 / p.expensive_turns as f64 * 100.0) as u64;
-        if pct >= 60 {
-            suggestions.push(format!(
-                "{pct}% of expensive turns were context-heavy. \
-                 Token cost is driven by context size, not output; shorter sessions or targeted /compact may help."
-            ));
+    for rec in recs {
+        println!();
+        for line in rec.snippet_body.lines() {
+            println!("{line}");
         }
     }
-
-    suggestions
 }
 
 // -- AI explanation via `claude -p` --
@@ -628,7 +734,7 @@ Analyze Claude Code usage metrics. 1-4 bullets, each with:
   Why: <why it may matter>
   Try: <one action>
 Plain text only. No markdown/bold. Hedged language only (may, likely, worth trying). \
-Do not repeat already_suggested items. Cite only payload facts. Under 150 words.";
+Do not repeat already_recommended items. Cite only payload facts. Under 150 words.";
 
 #[allow(clippy::too_many_arguments)]
 fn build_explain_payload(
@@ -640,6 +746,7 @@ fn build_explain_payload(
     sessions_with_tokens: u64,
     patterns: &PatternCounts,
     since: Option<DateTime<Utc>>,
+    recs: &[Recommendation],
 ) -> serde_json::Value {
     let n = patterns.sessions_analyzed;
 
@@ -676,7 +783,10 @@ fn build_explain_payload(
         .map(|(cmd, count)| json!({"command": cmd, "sessions": count}))
         .collect();
 
-    let suggestions = generate_suggestions(patterns);
+    let already_recommended: Vec<String> = recs
+        .iter()
+        .map(|r| format!("{}: {}", r.snippet_title, r.rationale))
+        .collect();
 
     let avg_cache = if n > 0 {
         (patterns.avg_cache_read_pct / n as f64) as u64
@@ -707,7 +817,7 @@ fn build_explain_payload(
         },
         "top_repeated_commands": repeated_json,
         "biggest_turns": biggest_turns_json,
-        "already_suggested": suggestions,
+        "already_recommended": already_recommended,
     })
 }
 
@@ -844,6 +954,7 @@ fn render_json(
     total_est_cost: f64,
     repo_tokens: &HashMap<String, u64>,
     patterns: &PatternCounts,
+    recs: &[Recommendation],
 ) -> Result<()> {
     let grand_total = total_input + total_output + total_cache_create + total_cache_read;
 
@@ -920,7 +1031,19 @@ fn render_json(
         .map(|(cmd, count)| json!({"command": cmd, "sessions": count}))
         .collect();
 
-    let suggestions = generate_suggestions(patterns);
+    let recommendations_json: Vec<serde_json::Value> = recs
+        .iter()
+        .map(|r| {
+            json!({
+                "kind": format!("{}", r.kind),
+                "priority": format!("{}", r.priority),
+                "evidence": r.evidence,
+                "rationale": r.rationale,
+                "snippet_title": r.snippet_title,
+                "snippet_body": r.snippet_body,
+            })
+        })
+        .collect();
 
     let obj = json!({
         "sessions": {
@@ -958,7 +1081,7 @@ fn render_json(
             "read_heavy_turns": patterns.read_heavy_turns,
             "top_repeated_commands": repeated_json,
         },
-        "suggestions": suggestions,
+        "recommendations": recommendations_json,
     });
     println!("{}", serde_json::to_string_pretty(&obj)?);
     Ok(())

@@ -1,3 +1,4 @@
+mod analysis;
 mod cli;
 mod fmt;
 mod ingest;
@@ -51,6 +52,9 @@ enum Commands {
         /// Ask Claude to interpret patterns and suggest optimizations
         #[arg(long)]
         explain: bool,
+        /// Print only recommended CLAUDE.md snippets
+        #[arg(long)]
+        emit_claude_md: bool,
         /// Only include sessions since this date (YYYY-MM-DD)
         #[arg(long)]
         since: Option<String>,
@@ -88,6 +92,7 @@ fn main() -> Result<()> {
         Commands::Summary {
             json,
             explain,
+            emit_claude_md,
             since,
             today,
             week,
@@ -111,7 +116,7 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            cli::summary::run(&store, since_dt, json, explain)
+            cli::summary::run(&store, since_dt, json, explain, emit_claude_md)
         }
         Commands::Ingest { hook_type } => ingest::hook::run(&store, &hook_type),
     }
