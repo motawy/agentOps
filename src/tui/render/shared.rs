@@ -15,11 +15,10 @@ pub(crate) mod palette {
     pub const BORDER: Color = Color::DarkGray;
     pub const CAUTION: Color = Color::Yellow;
     pub const DIM: Color = Color::Rgb(140, 140, 140);
+    pub const HIGHLIGHT_BG: Color = Color::Rgb(40, 50, 60);
     pub const LOOP: Color = Color::Magenta;
     pub const MUTED: Color = Color::Gray;
     pub const SECONDARY_TEXT: Color = Color::DarkGray;
-    pub const SELECT_BG: Color = Color::Cyan;
-    pub const SELECT_TEXT: Color = Color::Black;
     #[allow(dead_code)]
     pub const SUBTLE_BORDER: Color = Color::Gray;
     pub const TEXT: Color = Color::White;

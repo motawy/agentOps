@@ -166,7 +166,7 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(palette::SECONDARY_TEXT),
         ),
         Span::styled(
-            "    FLAGS",
+            format!("{:<28}", "    FLAGS"),
             Style::default().fg(palette::SECONDARY_TEXT),
         ),
     ]);
@@ -221,13 +221,11 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
     // inner_layout[1] is the blank separator line
     frame.render_widget(Paragraph::new(col_header), inner_layout[2]);
 
+    // Subtle background tint — preserves original span colors
     let highlight_style = if is_active {
-        Style::default()
-            .fg(palette::SELECT_TEXT)
-            .bg(palette::SELECT_BG)
-            .add_modifier(Modifier::BOLD)
+        Style::default().bg(palette::HIGHLIGHT_BG)
     } else {
-        Style::default().add_modifier(Modifier::BOLD)
+        Style::default()
     };
 
     let list = List::new(items)
@@ -302,8 +300,15 @@ fn hotspot_row(
         ),
         Span::raw("    "),
     ];
-    spans.extend(flag_badges(session.flags));
-    spans.push(Span::raw("    "));
+    // Fixed-width flags column so meter bars align across rows
+    let flags = flag_badges(session.flags);
+    let flags_char_width: usize = flags.iter().map(|s| s.content.len()).sum();
+    const FLAGS_COL_WIDTH: usize = 28;
+    spans.extend(flags);
+    let pad = FLAGS_COL_WIDTH.saturating_sub(flags_char_width);
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
     spans.push(Span::styled(
         meter(session.total_tokens, max_tokens, bar_width),
         Style::default().fg(bar_color),
@@ -379,13 +384,11 @@ fn render_recommendations(frame: &mut Frame, area: Rect, state: &AppState) {
         })
         .collect();
 
+    // Subtle background tint — preserves original span colors
     let highlight_style = if is_active {
-        Style::default()
-            .fg(palette::SELECT_TEXT)
-            .bg(palette::SELECT_BG)
-            .add_modifier(Modifier::BOLD)
+        Style::default().bg(palette::HIGHLIGHT_BG)
     } else {
-        Style::default().add_modifier(Modifier::BOLD)
+        Style::default()
     };
 
     let list = List::new(items)
