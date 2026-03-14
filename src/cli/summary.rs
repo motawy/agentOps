@@ -7,115 +7,169 @@ use crate::fmt;
 use crate::pricing;
 use crate::store::SqliteStore;
 use crate::transcript;
+use crate::turns;
+
+/// Per-session analysis used by the summary view.
+struct SessionAnalysis {
+    session_id: String,
+    repo: Option<String>,
+    total_tokens: u64,
+    est_cost: f64,
+    cache_read_pct: u64,
+    /// (turn_number, tokens, signals, tool_summary)
+    biggest_turn: Option<(usize, u64, Vec<String>, String)>,
+}
 
 pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool) -> Result<()> {
     let s = store.summary(since)?;
 
     let pricing_config = pricing::load().ok();
 
-    // -- token usage and cost --
+    // -- per-session analysis --
     let mut total_input: u64 = 0;
     let mut total_output: u64 = 0;
     let mut total_cache_create: u64 = 0;
     let mut total_cache_read: u64 = 0;
     let mut sessions_with_tokens: u64 = 0;
     let mut total_est_cost: f64 = 0.0;
-    // (session_id, repo, total_tokens, est_cost)
-    let mut per_session: Vec<(String, Option<String>, u64, f64)> = Vec::new();
-    // (repo, total_tokens, est_cost)
-    let mut repo_costs: std::collections::HashMap<String, (u64, f64)> =
+    let mut analyses: Vec<SessionAnalysis> = Vec::new();
+    // (session_id, turn_number, tokens, signals, tool_summary)
+    let mut all_turns: Vec<(String, usize, u64, Vec<String>, String)> = Vec::new();
+    let mut repo_tokens: std::collections::HashMap<String, u64> =
         std::collections::HashMap::new();
 
     for (session_id, tp) in &s.transcript_paths {
-        if let Ok(usage) = transcript::read_usage(Path::new(tp)) {
+        if let Ok(analysis) = transcript::analyze(Path::new(tp)) {
+            let usage = &analysis.total;
             let total = usage.total_tokens();
-            if total > 0 {
-                total_input += usage.input_tokens;
-                total_output += usage.output_tokens;
-                total_cache_create += usage.cache_creation_input_tokens;
-                total_cache_read += usage.cache_read_input_tokens;
-                sessions_with_tokens += 1;
+            if total == 0 {
+                continue;
+            }
 
-                let est = pricing_config
-                    .as_ref()
-                    .and_then(|c| c.profile_for(usage.model.as_deref()))
-                    .map(|p| {
-                        p.estimate(
-                            usage.input_tokens,
-                            usage.output_tokens,
-                            usage.cache_creation_input_tokens,
-                            usage.cache_read_input_tokens,
-                        )
-                    })
-                    .unwrap_or(0.0);
-                total_est_cost += est;
+            total_input += usage.input_tokens;
+            total_output += usage.output_tokens;
+            total_cache_create += usage.cache_creation_input_tokens;
+            total_cache_read += usage.cache_read_input_tokens;
+            sessions_with_tokens += 1;
 
-                let repo = s
-                    .most_active
-                    .iter()
-                    .find(|(id, _, _)| id == session_id)
-                    .and_then(|(_, r, _)| r.clone());
+            let est = pricing_config
+                .as_ref()
+                .and_then(|c| c.profile_for(usage.model.as_deref()))
+                .map(|p| {
+                    p.estimate(
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cache_creation_input_tokens,
+                        usage.cache_read_input_tokens,
+                    )
+                })
+                .unwrap_or(0.0);
+            total_est_cost += est;
 
-                if let Some(ref r) = repo {
-                    let entry = repo_costs.entry(r.clone()).or_default();
-                    entry.0 += total;
-                    entry.1 += est;
+            let repo = s
+                .most_active
+                .iter()
+                .find(|(id, _, _)| id == session_id)
+                .and_then(|(_, r, _)| r.clone());
+
+            if let Some(ref r) = repo {
+                *repo_tokens.entry(r.clone()).or_default() += total;
+            }
+
+            let cache_read_pct = if total > 0 {
+                (usage.cache_read_input_tokens as f64 / total as f64 * 100.0) as u64
+            } else {
+                0
+            };
+
+            // Per-turn analysis: pair transcript turns with hook turns
+            let events = store.get_events_for_session(session_id).unwrap_or_default();
+            let turn_list = turns::extract_turns(&events);
+            let per_turn = &analysis.per_turn;
+            let offset = per_turn.len().saturating_sub(turn_list.len());
+
+            let mut biggest_turn: Option<(usize, u64, Vec<String>, String)> = None;
+
+            for (i, turn) in turn_list.iter().enumerate() {
+                let turn_tokens = per_turn
+                    .get(i + offset)
+                    .map(|tu| tu.total_tokens())
+                    .unwrap_or(0);
+
+                if turn_tokens == 0 {
+                    continue;
                 }
 
-                per_session.push((session_id.clone(), repo, total, est));
+                let mut signals = turn.signal_labels();
+                // Check for expensive turn relative to session mean
+                let mean = if !turn_list.is_empty() {
+                    total / turn_list.len() as u64
+                } else {
+                    0
+                };
+                if mean > 0 && turn_tokens > mean * 3 && turn_tokens > 100_000 {
+                    signals.push("expensive turn".to_string());
+                }
+                // Cache-heavy signal for individual turns
+                if let Some(tu) = per_turn.get(i + offset) {
+                    let turn_total = tu.total_tokens();
+                    if turn_total > 0 {
+                        let cr_pct =
+                            (tu.cache_read_input_tokens as f64 / turn_total as f64 * 100.0) as u64;
+                        if cr_pct >= 85 {
+                            signals.push("context-heavy".to_string());
+                        }
+                    }
+                }
+
+                let tool_summary = turn.tool_summary();
+
+                all_turns.push((
+                    session_id.clone(),
+                    turn.number,
+                    turn_tokens,
+                    signals.clone(),
+                    tool_summary.clone(),
+                ));
+
+                if biggest_turn
+                    .as_ref()
+                    .map(|(_, t, _, _)| turn_tokens > *t)
+                    .unwrap_or(true)
+                {
+                    biggest_turn = Some((turn.number, turn_tokens, signals, tool_summary));
+                }
             }
+
+            analyses.push(SessionAnalysis {
+                session_id: session_id.clone(),
+                repo,
+                total_tokens: total,
+                est_cost: est,
+                cache_read_pct,
+                biggest_turn,
+            });
         }
     }
 
+    // Sort sessions by tokens (primary metric)
+    analyses.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+    // Sort all turns by tokens
+    all_turns.sort_by(|a, b| b.2.cmp(&a.2));
+
     if json {
-        let grand_total = total_input + total_output + total_cache_create + total_cache_read;
-        let mut by_cost = per_session.clone();
-        by_cost.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
-        let top_by_cost: Vec<serde_json::Value> = by_cost
-            .iter()
-            .take(5)
-            .map(|(id, repo, tokens, cost)| {
-                json!({"session_id": id, "repo": repo, "tokens": tokens, "estimated_cost_usd": cost})
-            })
-            .collect();
-
-        let top_tools_json: Vec<serde_json::Value> = s.top_tools.iter()
-            .map(|(t, c)| json!({"name": t, "count": c}))
-            .collect();
-        let top_repos_json: Vec<serde_json::Value> = s.top_repos.iter()
-            .map(|(r, c)| {
-                let cost = repo_costs.get(r).map(|(_, c)| *c).unwrap_or(0.0);
-                json!({"path": r, "events": c, "estimated_cost_usd": cost})
-            })
-            .collect();
-        let most_active_json: Vec<serde_json::Value> = s.most_active.iter()
-            .map(|(id, repo, count)| json!({"session_id": id, "repo": repo, "events": count}))
-            .collect();
-
-        let obj = json!({
-            "sessions": {
-                "total": s.total_sessions,
-                "running": s.running_sessions,
-                "finished": s.finished_sessions,
-            },
-            "events": s.total_events,
-            "tool_calls": s.total_tool_calls,
-            "tokens": {
-                "input": total_input,
-                "output": total_output,
-                "cache_creation": total_cache_create,
-                "cache_read": total_cache_read,
-                "total": grand_total,
-                "sessions_with_data": sessions_with_tokens,
-            },
-            "estimated_cost_usd": total_est_cost,
-            "top_tools": top_tools_json,
-            "top_repos": top_repos_json,
-            "most_active_sessions": most_active_json,
-            "top_sessions_by_cost": top_by_cost,
-        });
-        println!("{}", serde_json::to_string_pretty(&obj)?);
-        return Ok(());
+        return render_json(
+            &s,
+            &analyses,
+            &all_turns,
+            total_input,
+            total_output,
+            total_cache_create,
+            total_cache_read,
+            sessions_with_tokens,
+            total_est_cost,
+            &repo_tokens,
+        );
     }
 
     // -- text output --
@@ -142,8 +196,7 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool) -> Res
         println!("  total:          {:>10}", fmt::tokens(grand_total));
 
         if pricing_config.is_some() && total_est_cost > 0.0 {
-            println!();
-            println!("Estimated total cost: {}", fmt::cost(total_est_cost));
+            println!("  est. cost:      {:>10}", fmt::cost(total_est_cost));
         }
     }
 
@@ -159,70 +212,87 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool) -> Res
         println!();
         println!("Top repos:");
         for (repo, count) in &s.top_repos {
-            let cost_str = repo_costs
+            let tokens_str = repo_tokens
                 .get(repo)
-                .filter(|(_, c)| *c > 0.0)
-                .map(|(_, c)| format!("  ~{}", fmt::cost(*c)))
+                .filter(|t| **t > 0)
+                .map(|t| format!("  {}", fmt::tokens(*t)))
                 .unwrap_or_default();
             println!(
                 "  {:>6}  {}{}",
                 count,
                 fmt::ellipsize(repo, 50),
-                cost_str
+                tokens_str,
             );
         }
     }
 
-    if !s.most_active.is_empty() {
+    // -- biggest sessions by tokens --
+    if !analyses.is_empty() {
         println!();
-        println!("Most active sessions:");
-        for (id, repo, count) in &s.most_active {
-            let id_short = &id[..id.len().min(8)];
-            let repo_display = repo
+        println!("Biggest sessions by tokens:");
+        for sa in analyses.iter().take(5) {
+            let id_short = &sa.session_id[..sa.session_id.len().min(8)];
+            let repo_display = sa
+                .repo
                 .as_deref()
-                .map(|r| fmt::ellipsize(r, 45))
+                .map(|r| fmt::ellipsize(r, 30))
                 .unwrap_or_else(|| "-".to_string());
-            println!("  {:<10} {:>5} events  {}", id_short, count, repo_display);
-        }
-    }
+            let cost_str = if sa.est_cost > 0.0 {
+                format!("  ~{}", fmt::cost(sa.est_cost))
+            } else {
+                String::new()
+            };
+            let cache_str = if sa.cache_read_pct >= 80 {
+                format!("  ({}% cache read)", sa.cache_read_pct)
+            } else {
+                String::new()
+            };
 
-    // Top sessions by estimated cost (more useful than by raw tokens)
-    if per_session.iter().any(|(_, _, _, c)| *c > 0.0) {
-        let mut by_cost = per_session.clone();
-        by_cost.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
-        println!();
-        println!("Top sessions by estimated cost:");
-        for (id, repo, tokens, cost) in by_cost.iter().take(5) {
-            let id_short = &id[..id.len().min(8)];
-            let repo_display = repo
-                .as_deref()
-                .map(|r| fmt::ellipsize(r, 35))
-                .unwrap_or_else(|| "-".to_string());
             println!(
-                "  {:<10} {:>7}  {:>10}  {}",
+                "  {:<10} {:>10}{}{}  {}",
                 id_short,
-                fmt::cost(*cost),
-                fmt::tokens(*tokens),
+                fmt::tokens(sa.total_tokens),
+                cost_str,
+                cache_str,
                 repo_display,
             );
+
+            // Show dominant turn for this session
+            if let Some((turn_num, turn_tokens, ref signals, ref tools)) = sa.biggest_turn {
+                let pct = if sa.total_tokens > 0 {
+                    (turn_tokens as f64 / sa.total_tokens as f64 * 100.0) as u64
+                } else {
+                    0
+                };
+                let signal_str = if signals.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", signals.join(", "))
+                };
+                println!(
+                    "             └ turn #{turn_num}: {} ({pct}% of session)  {tools}{signal_str}",
+                    fmt::tokens(turn_tokens),
+                );
+            }
         }
-    } else if per_session.len() > 1 {
-        // Fallback: show by tokens if no cost data
-        let mut by_tokens = per_session;
-        by_tokens.sort_by(|a, b| b.2.cmp(&a.2));
+    }
+
+    // -- biggest individual turns across all sessions --
+    if all_turns.len() > 1 {
         println!();
-        println!("Top sessions by tokens:");
-        for (id, repo, total, _) in by_tokens.iter().take(5) {
-            let id_short = &id[..id.len().min(8)];
-            let repo_display = repo
-                .as_deref()
-                .map(|r| fmt::ellipsize(r, 45))
-                .unwrap_or_else(|| "-".to_string());
+        println!("Biggest turns by tokens:");
+        for (session_id, turn_num, tokens, signals, tools) in all_turns.iter().take(5) {
+            let id_short = &session_id[..session_id.len().min(8)];
+            let signal_str = if signals.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", signals.join(", "))
+            };
             println!(
-                "  {:<10} {:>10}  {}",
+                "  {:<10} #{:<3} {:>10}  {tools}{signal_str}",
                 id_short,
-                fmt::tokens(*total),
-                repo_display
+                turn_num,
+                fmt::tokens(*tokens),
             );
         }
     }
@@ -233,5 +303,97 @@ pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool) -> Res
         println!("Costs estimated from ~/.agentops/pricing.json. Not official billing.");
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_json(
+    s: &crate::store::Summary,
+    analyses: &[SessionAnalysis],
+    all_turns: &[(String, usize, u64, Vec<String>, String)],
+    total_input: u64,
+    total_output: u64,
+    total_cache_create: u64,
+    total_cache_read: u64,
+    sessions_with_tokens: u64,
+    total_est_cost: f64,
+    repo_tokens: &std::collections::HashMap<String, u64>,
+) -> Result<()> {
+    let grand_total = total_input + total_output + total_cache_create + total_cache_read;
+
+    let sessions_json: Vec<serde_json::Value> = analyses
+        .iter()
+        .take(10)
+        .map(|sa| {
+            let bt = sa.biggest_turn.as_ref().map(|(num, tokens, signals, tools)| {
+                json!({
+                    "turn_number": num,
+                    "tokens": tokens,
+                    "signals": signals,
+                    "tools": tools,
+                })
+            });
+            json!({
+                "session_id": sa.session_id,
+                "repo": sa.repo,
+                "total_tokens": sa.total_tokens,
+                "estimated_cost_usd": sa.est_cost,
+                "cache_read_pct": sa.cache_read_pct,
+                "biggest_turn": bt,
+            })
+        })
+        .collect();
+
+    let turns_json: Vec<serde_json::Value> = all_turns
+        .iter()
+        .take(10)
+        .map(|(sid, num, tokens, signals, tools)| {
+            json!({
+                "session_id": sid,
+                "turn_number": num,
+                "tokens": tokens,
+                "signals": signals,
+                "tools": tools,
+            })
+        })
+        .collect();
+
+    let top_tools_json: Vec<serde_json::Value> = s
+        .top_tools
+        .iter()
+        .map(|(t, c)| json!({"name": t, "count": c}))
+        .collect();
+    let top_repos_json: Vec<serde_json::Value> = s
+        .top_repos
+        .iter()
+        .map(|(r, c)| {
+            let tokens = repo_tokens.get(r).copied().unwrap_or(0);
+            json!({"path": r, "events": c, "tokens": tokens})
+        })
+        .collect();
+
+    let obj = json!({
+        "sessions": {
+            "total": s.total_sessions,
+            "running": s.running_sessions,
+            "finished": s.finished_sessions,
+        },
+        "events": s.total_events,
+        "tool_calls": s.total_tool_calls,
+        "tokens": {
+            "input": total_input,
+            "output": total_output,
+            "cache_creation": total_cache_create,
+            "cache_read": total_cache_read,
+            "total": grand_total,
+            "sessions_with_data": sessions_with_tokens,
+        },
+        "estimated_cost_usd": total_est_cost,
+        "top_tools": top_tools_json,
+        "top_repos": top_repos_json,
+        "biggest_sessions_by_tokens": sessions_json,
+        "biggest_turns_by_tokens": turns_json,
+    });
+    println!("{}", serde_json::to_string_pretty(&obj)?);
     Ok(())
 }
