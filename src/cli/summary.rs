@@ -1,4 +1,6 @@
 use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde_json::json;
 use std::path::Path;
 
 use crate::fmt;
@@ -6,15 +8,8 @@ use crate::pricing;
 use crate::store::SqliteStore;
 use crate::transcript;
 
-pub fn run(store: &SqliteStore) -> Result<()> {
-    let s = store.summary()?;
-
-    println!(
-        "Sessions:   {} total ({} running, {} finished)",
-        s.total_sessions, s.running_sessions, s.finished_sessions
-    );
-    println!("Events:     {}", s.total_events);
-    println!("Tool calls: {}", s.total_tool_calls);
+pub fn run(store: &SqliteStore, since: Option<DateTime<Utc>>, json: bool) -> Result<()> {
+    let s = store.summary(since)?;
 
     let pricing_config = pricing::load().ok();
 
@@ -71,6 +66,70 @@ pub fn run(store: &SqliteStore) -> Result<()> {
             }
         }
     }
+
+    if json {
+        let grand_total = total_input + total_output + total_cache_create + total_cache_read;
+        let mut by_cost = per_session.clone();
+        by_cost.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+        let top_by_cost: Vec<serde_json::Value> = by_cost
+            .iter()
+            .take(5)
+            .map(|(id, repo, tokens, cost)| {
+                json!({"session_id": id, "repo": repo, "tokens": tokens, "estimated_cost_usd": cost})
+            })
+            .collect();
+
+        let top_tools_json: Vec<serde_json::Value> = s.top_tools.iter()
+            .map(|(t, c)| json!({"name": t, "count": c}))
+            .collect();
+        let top_repos_json: Vec<serde_json::Value> = s.top_repos.iter()
+            .map(|(r, c)| {
+                let cost = repo_costs.get(r).map(|(_, c)| *c).unwrap_or(0.0);
+                json!({"path": r, "events": c, "estimated_cost_usd": cost})
+            })
+            .collect();
+        let most_active_json: Vec<serde_json::Value> = s.most_active.iter()
+            .map(|(id, repo, count)| json!({"session_id": id, "repo": repo, "events": count}))
+            .collect();
+
+        let obj = json!({
+            "sessions": {
+                "total": s.total_sessions,
+                "running": s.running_sessions,
+                "finished": s.finished_sessions,
+            },
+            "events": s.total_events,
+            "tool_calls": s.total_tool_calls,
+            "tokens": {
+                "input": total_input,
+                "output": total_output,
+                "cache_creation": total_cache_create,
+                "cache_read": total_cache_read,
+                "total": grand_total,
+                "sessions_with_data": sessions_with_tokens,
+            },
+            "estimated_cost_usd": total_est_cost,
+            "top_tools": top_tools_json,
+            "top_repos": top_repos_json,
+            "most_active_sessions": most_active_json,
+            "top_sessions_by_cost": top_by_cost,
+        });
+        println!("{}", serde_json::to_string_pretty(&obj)?);
+        return Ok(());
+    }
+
+    // -- text output --
+    if let Some(ref dt) = since {
+        println!("Since: {}", dt.format("%Y-%m-%d %H:%M"));
+        println!();
+    }
+
+    println!(
+        "Sessions:   {} total ({} running, {} finished)",
+        s.total_sessions, s.running_sessions, s.finished_sessions
+    );
+    println!("Events:     {}", s.total_events);
+    println!("Tool calls: {}", s.total_tool_calls);
 
     if sessions_with_tokens > 0 {
         let grand_total = total_input + total_output + total_cache_create + total_cache_read;

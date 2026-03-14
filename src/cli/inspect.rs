@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use serde_json::json;
 use std::path::Path;
 
 use crate::fmt;
@@ -9,7 +10,7 @@ use crate::turns;
 
 const IDLE_GAP_THRESHOLD_SECS: i64 = 600; // 10 minutes
 
-pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
+pub fn run(store: &SqliteStore, session_id: &str, raw: bool, json: bool) -> Result<()> {
     let matches = store.find_sessions(session_id)?;
 
     let session = match matches.len() {
@@ -26,23 +27,9 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
         }
     };
 
-    // -- header --
-    println!("Session: {}", session.session_id);
-    if let Some(ref repo) = session.repo_path {
-        println!("Repo:    {repo}");
-    }
-    println!("Status:  {}", session.status);
-    println!(
-        "Started: {}",
-        session.started_at.format("%Y-%m-%d %H:%M:%S")
-    );
-    if let Some(ended) = session.ended_at {
-        let dur = ended - session.started_at;
-        println!("Ended:   {}", ended.format("%Y-%m-%d %H:%M:%S"));
-        println!("Duration: {}", fmt::duration(dur.num_seconds()));
-    }
+    // -- collect data --
 
-    // -- transcript analysis (tokens + per-turn usage) --
+    // Transcript analysis
     let pricing_config = pricing::load().ok();
     let mut analysis: Option<transcript::TranscriptAnalysis> = None;
     let mut session_model: Option<String> = None;
@@ -50,6 +37,7 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
     let mut session_cache_read: u64 = 0;
     let session_output: u64;
     let mut session_est_cost: f64 = 0.0;
+    let mut token_breakdown: Option<serde_json::Value> = None;
 
     if let Some(ref tp) = session.transcript_path {
         if let Ok(a) = transcript::analyze(Path::new(tp)) {
@@ -59,42 +47,13 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
             session_cache_read = usage.cache_read_input_tokens;
             session_output = usage.output_tokens;
 
-            if let Some(ref m) = usage.model {
-                println!("Model:   {m}");
-            }
-
-            println!();
-            println!(
-                "Tokens:  {} total ({} in, {} out, {} cache write, {} cache read)",
-                fmt::tokens(session_total_tokens),
-                fmt::tokens(usage.input_tokens),
-                fmt::tokens(usage.output_tokens),
-                fmt::tokens(usage.cache_creation_input_tokens),
-                fmt::tokens(usage.cache_read_input_tokens),
-            );
-
-            // Cache profile insight
-            if session_total_tokens > 0 {
-                let cache_read_pct =
-                    (session_cache_read as f64 / session_total_tokens as f64 * 100.0) as u64;
-                if cache_read_pct >= 80 {
-                    println!(
-                        "         Cache read was {cache_read_pct}% of total — high context reuse"
-                    );
-                }
-                if session_total_tokens > 10_000 && session_output * 20 < session_total_tokens {
-                    let output_pct_f =
-                        session_output as f64 / session_total_tokens as f64 * 100.0;
-                    let pct_str = if output_pct_f < 1.0 {
-                        "<1%".to_string()
-                    } else {
-                        format!("{:.0}%", output_pct_f)
-                    };
-                    println!(
-                        "         Output was {pct_str} of tokens — most cost was context loading"
-                    );
-                }
-            }
+            token_breakdown = Some(json!({
+                "input": usage.input_tokens,
+                "output": usage.output_tokens,
+                "cache_creation": usage.cache_creation_input_tokens,
+                "cache_read": usage.cache_read_input_tokens,
+                "total": session_total_tokens,
+            }));
 
             if let Some(ref config) = pricing_config {
                 if let Some(profile) = config.profile_for(session_model.as_deref()) {
@@ -104,22 +63,22 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
                         usage.cache_creation_input_tokens,
                         usage.cache_read_input_tokens,
                     );
-                    println!(
-                        "Est. cost: {} ({} pricing)",
-                        fmt::cost(session_est_cost),
-                        profile.name,
-                    );
                 }
             }
 
+            // Need session_output for cache insights
+            let _ = session_output;
             analysis = Some(a);
+        } else {
+            session_output = 0;
         }
+    } else {
+        session_output = 0;
     }
 
-    // -- load events and build turns --
+    // Events and turns
     let events = store.get_events_for_session(&session.session_id)?;
 
-    // Tool totals
     let tool_totals: Vec<(String, usize)> = {
         let mut counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
@@ -135,6 +94,170 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
         v
     };
 
+    let turn_list = turns::extract_turns(&events);
+
+    // Per-turn token attribution
+    let per_turn = analysis.as_ref().map(|a| &a.per_turn);
+    let offset = per_turn
+        .map(|pts| pts.len().saturating_sub(turn_list.len()))
+        .unwrap_or(0);
+
+    let turn_tokens: Vec<Option<&transcript::TurnUsage>> = per_turn
+        .map(|pts| {
+            turn_list
+                .iter()
+                .enumerate()
+                .map(|(i, _)| pts.get(i + offset))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![None; turn_list.len()]);
+
+    let turn_token_totals: Vec<u64> = turn_tokens
+        .iter()
+        .map(|tu| tu.map(|t| t.total_tokens()).unwrap_or(0))
+        .collect();
+
+    let mean_tokens = if !turn_token_totals.is_empty() {
+        let sum: u64 = turn_token_totals.iter().sum();
+        sum / turn_token_totals.len() as u64
+    } else {
+        0
+    };
+
+    let profile = pricing_config
+        .as_ref()
+        .and_then(|c| c.profile_for(session_model.as_deref()));
+
+    // -- JSON output --
+    if json {
+        let turns_json: Vec<serde_json::Value> = turn_list
+            .iter()
+            .enumerate()
+            .map(|(i, turn)| {
+                let mut turn_cost = 0.0;
+                let tokens_val = if let Some(tu) = turn_tokens[i] {
+                    if let Some(p) = profile {
+                        turn_cost = p.estimate(
+                            tu.input_tokens,
+                            tu.output_tokens,
+                            tu.cache_creation_input_tokens,
+                            tu.cache_read_input_tokens,
+                        );
+                    }
+                    json!({
+                        "input": tu.input_tokens,
+                        "output": tu.output_tokens,
+                        "cache_creation": tu.cache_creation_input_tokens,
+                        "cache_read": tu.cache_read_input_tokens,
+                        "total": turn_token_totals[i],
+                    })
+                } else {
+                    serde_json::Value::Null
+                };
+
+                json!({
+                    "number": turn.number,
+                    "started_at": turn.started_at.to_rfc3339(),
+                    "ended_at": turn.ended_at.map(|t| t.to_rfc3339()),
+                    "duration_secs": turn.duration_secs(),
+                    "phase": turn.phase(),
+                    "tools": turn.tools,
+                    "tokens": tokens_val,
+                    "estimated_cost_usd": turn_cost,
+                    "signals": turn.signal_labels(),
+                    "bash_commands": turn.bash_commands,
+                })
+            })
+            .collect();
+
+        let obj = json!({
+            "session_id": session.session_id,
+            "repo": session.repo_path,
+            "status": session.status.to_string(),
+            "started_at": session.started_at.to_rfc3339(),
+            "ended_at": session.ended_at.map(|t| t.to_rfc3339()),
+            "duration_secs": session.ended_at.map(|e| (e - session.started_at).num_seconds()),
+            "model": session_model,
+            "tokens": token_breakdown,
+            "estimated_cost_usd": session_est_cost,
+            "events": events.len(),
+            "tool_totals": tool_totals.iter().map(|(n, c)| json!({"name": n, "count": c})).collect::<Vec<_>>(),
+            "turns": turns_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&obj)?);
+        return Ok(());
+    }
+
+    // -- text output --
+
+    // Header
+    println!("Session: {}", session.session_id);
+    if let Some(ref repo) = session.repo_path {
+        println!("Repo:    {repo}");
+    }
+    println!("Status:  {}", session.status);
+    println!(
+        "Started: {}",
+        session.started_at.format("%Y-%m-%d %H:%M:%S")
+    );
+    if let Some(ended) = session.ended_at {
+        let dur = ended - session.started_at;
+        println!("Ended:   {}", ended.format("%Y-%m-%d %H:%M:%S"));
+        println!("Duration: {}", fmt::duration(dur.num_seconds()));
+    }
+
+    // Transcript token info
+    if let Some(ref a) = analysis {
+        let usage = &a.total;
+        if let Some(ref m) = session_model {
+            println!("Model:   {m}");
+        }
+
+        println!();
+        println!(
+            "Tokens:  {} total ({} in, {} out, {} cache write, {} cache read)",
+            fmt::tokens(session_total_tokens),
+            fmt::tokens(usage.input_tokens),
+            fmt::tokens(usage.output_tokens),
+            fmt::tokens(usage.cache_creation_input_tokens),
+            fmt::tokens(usage.cache_read_input_tokens),
+        );
+
+        // Cache profile insight
+        if session_total_tokens > 0 {
+            let cache_read_pct =
+                (session_cache_read as f64 / session_total_tokens as f64 * 100.0) as u64;
+            if cache_read_pct >= 80 {
+                println!(
+                    "         Cache read was {cache_read_pct}% of total — high context reuse"
+                );
+            }
+            if session_total_tokens > 10_000 && session_output * 20 < session_total_tokens {
+                let output_pct_f =
+                    session_output as f64 / session_total_tokens as f64 * 100.0;
+                let pct_str = if output_pct_f < 1.0 {
+                    "<1%".to_string()
+                } else {
+                    format!("{:.0}%", output_pct_f)
+                };
+                println!(
+                    "         Output was {pct_str} of tokens — most cost was context loading"
+                );
+            }
+        }
+
+        if let Some(ref config) = pricing_config {
+            if let Some(p) = config.profile_for(session_model.as_deref()) {
+                println!(
+                    "Est. cost: {} ({} pricing)",
+                    fmt::cost(session_est_cost),
+                    p.name,
+                );
+            }
+        }
+    }
+
+    // Activity line (turns first, then events)
     let tool_str = if tool_totals.is_empty() {
         String::new()
     } else {
@@ -145,11 +268,10 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
         format!(" ({})", parts.join(", "))
     };
 
-    let turn_list = turns::extract_turns(&events);
     println!(
-        "Activity: {} events across {} turns{}",
-        events.len(),
+        "Activity: {} turns, {} events{}",
         turn_list.len(),
+        events.len(),
         tool_str,
     );
 
@@ -167,41 +289,9 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
         return Ok(());
     }
 
-    // -- per-turn token attribution --
-    let per_turn = analysis.as_ref().map(|a| &a.per_turn);
-    let offset = per_turn
-        .map(|pts| pts.len().saturating_sub(turn_list.len()))
-        .unwrap_or(0);
-
-    let turn_tokens: Vec<Option<&transcript::TurnUsage>> = per_turn
-        .map(|pts| {
-            turn_list
-                .iter()
-                .enumerate()
-                .map(|(i, _)| pts.get(i + offset))
-                .collect()
-        })
-        .unwrap_or_else(|| vec![None; turn_list.len()]);
-
-    // Compute mean tokens for expensive-turn detection
-    let turn_token_totals: Vec<u64> = turn_tokens
-        .iter()
-        .map(|tu| tu.map(|t| t.total_tokens()).unwrap_or(0))
-        .collect();
-    let mean_tokens = if !turn_token_totals.is_empty() {
-        let sum: u64 = turn_token_totals.iter().sum();
-        sum / turn_token_totals.len() as u64
-    } else {
-        0
-    };
-
-    let profile = pricing_config
-        .as_ref()
-        .and_then(|c| c.profile_for(session_model.as_deref()));
-
-    // -- turn summaries --
-    let mut idle_gaps: Vec<(usize, i64)> = Vec::new(); // (turn_number, gap_secs)
-    let mut max_turn_cost: (usize, f64) = (0, 0.0); // (turn_number, cost)
+    // -- per-turn summaries --
+    let mut idle_gaps: Vec<(usize, i64)> = Vec::new();
+    let mut max_turn_cost: (usize, f64) = (0, 0.0);
 
     if !turn_list.is_empty() {
         println!();
@@ -223,14 +313,13 @@ pub fn run(store: &SqliteStore, session_id: &str, raw: bool) -> Result<()> {
             let dur = turn
                 .duration_secs()
                 .map(|s| fmt::duration(s))
-                .unwrap_or_else(|| "...".to_string());
+                .unwrap_or_else(|| "open".to_string());
 
             // Token/cost info for this turn
             let turn_total = turn_token_totals[i];
             let mut turn_cost: f64 = 0.0;
             let token_str = if let Some(tu) = turn_tokens[i] {
                 if turn_total == 0 {
-                    // Mapped but zero — likely attribution gap
                     "  (unmapped)".to_string()
                 } else {
                     let cost_str = if let Some(p) = profile {

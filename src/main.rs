@@ -8,6 +8,7 @@ mod transcript;
 mod turns;
 
 use anyhow::Result;
+use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -37,10 +38,29 @@ enum Commands {
         /// Show raw event timeline instead of turn summaries
         #[arg(long)]
         raw: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show usage summary across all sessions
-    Summary,
+    Summary {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+        /// Only include sessions since this date (YYYY-MM-DD)
+        #[arg(long)]
+        since: Option<String>,
+        /// Shorthand for --since today
+        #[arg(long)]
+        today: bool,
+        /// Shorthand for --since 7 days ago
+        #[arg(long)]
+        week: bool,
+        /// Shorthand for --since 30 days ago
+        #[arg(long, name = "month")]
+        month: bool,
+    },
 
     /// Ingest a hook event from stdin
     Ingest {
@@ -57,8 +77,38 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Live { raw } => cli::live::run(&store, raw),
         Commands::Sessions => cli::sessions::run(&store),
-        Commands::Inspect { session_id, raw } => cli::inspect::run(&store, &session_id, raw),
-        Commands::Summary => cli::summary::run(&store),
+        Commands::Inspect {
+            session_id,
+            raw,
+            json,
+        } => cli::inspect::run(&store, &session_id, raw, json),
+        Commands::Summary {
+            json,
+            since,
+            today,
+            week,
+            month,
+        } => {
+            let since_dt = if today {
+                Some(Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc())
+            } else if week {
+                Some(Utc::now() - Duration::days(7))
+            } else if month {
+                Some(Utc::now() - Duration::days(30))
+            } else if let Some(ref s) = since {
+                Some(
+                    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                        .map(|d| d.and_hms_opt(0, 0, 0).unwrap().and_utc())
+                        .unwrap_or_else(|_| {
+                            eprintln!("Invalid date format: {s} (expected YYYY-MM-DD)");
+                            std::process::exit(1);
+                        }),
+                )
+            } else {
+                None
+            };
+            cli::summary::run(&store, since_dt, json)
+        }
         Commands::Ingest { hook_type } => ingest::hook::run(&store, &hook_type),
     }
 }
