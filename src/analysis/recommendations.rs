@@ -21,7 +21,6 @@ impl std::fmt::Display for RecommendationKind {
 pub enum Priority {
     High,
     Medium,
-    Low,
 }
 
 impl std::fmt::Display for Priority {
@@ -29,7 +28,6 @@ impl std::fmt::Display for Priority {
         match self {
             Priority::High => write!(f, "High"),
             Priority::Medium => write!(f, "Medium"),
-            Priority::Low => write!(f, "Low"),
         }
     }
 }
@@ -50,9 +48,6 @@ pub struct NotableTurn {
     pub tokens: u64,
     pub reads: usize,
     pub edits: usize,
-    pub bash_count: usize,
-    pub cache_read_pct: u64,
-    pub is_expensive: bool,
     pub repeated_commands: Vec<(String, usize)>,
 }
 
@@ -61,7 +56,6 @@ pub struct PatternData {
     pub sessions_analyzed: u64,
     pub context_heavy_sessions: u64,
     pub sessions_with_repeats: u64,
-    pub sessions_with_idle_gaps: u64,
     pub expensive_turns: u64,
     pub expensive_read_heavy: u64,
     pub expensive_context_heavy: u64,
@@ -296,7 +290,6 @@ mod tests {
             sessions_analyzed: 5,
             context_heavy_sessions: 0,
             sessions_with_repeats: 0,
-            sessions_with_idle_gaps: 0,
             expensive_turns: 0,
             expensive_read_heavy: 0,
             expensive_context_heavy: 0,
@@ -314,9 +307,6 @@ mod tests {
             tokens,
             reads,
             edits: 0,
-            bash_count: 0,
-            cache_read_pct: 50,
-            is_expensive: tokens > 100_000,
             repeated_commands: Vec::new(),
         }
     }

@@ -263,9 +263,6 @@ pub fn run(
                         tokens: turn_tokens,
                         reads: turn_read,
                         edits: turn_edit,
-                        bash_count: turn_bash,
-                        cache_read_pct: turn_cache_read_pct,
-                        is_expensive,
                         repeated_commands: turn_repeated_commands,
                     });
                 }
@@ -318,7 +315,6 @@ pub fn run(
         sessions_analyzed: patterns.sessions_analyzed,
         context_heavy_sessions: patterns.context_heavy_sessions,
         sessions_with_repeats: patterns.sessions_with_repeats,
-        sessions_with_idle_gaps: patterns.sessions_with_idle_gaps,
         expensive_turns: patterns.expensive_turns,
         expensive_read_heavy: patterns.expensive_read_heavy,
         expensive_context_heavy: patterns.expensive_context_heavy,
