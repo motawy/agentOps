@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
-use crate::cli::summary::SessionAnalysis;
+use crate::cli::summary::{SessionAnalysis, SessionFlags};
 use crate::fmt;
 use crate::tui::render::shared::*;
 use crate::tui::state::{ActiveSection, AppState};
@@ -16,11 +16,11 @@ pub(crate) fn draw(frame: &mut Frame, state: &AppState) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),        // header + blank line
-            Constraint::Length(3),        // headline metrics
-            Constraint::Min(10),         // hotspots table (gets remaining, but capped by content)
+            Constraint::Length(2),         // header + blank line
+            Constraint::Length(3),         // headline metrics
+            Constraint::Min(10),           // hotspots table
             Constraint::Length(rec_height), // recommendations
-            Constraint::Length(1),        // footer
+            Constraint::Length(1),         // footer
         ])
         .split(frame.area());
 
@@ -171,8 +171,14 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
         ),
     ]);
 
-    // Reserve lines for: header, blank, col_header, footer indicator = 4
-    let available_rows = area.height.saturating_sub(4) as usize;
+    // Dim gray separator under column headers
+    let separator = Line::from(Span::styled(
+        "─".repeat(area.width as usize),
+        Style::default().fg(palette::BORDER),
+    ));
+
+    // Reserve lines: header, blank, col_header, separator, footer = 5
+    let available_rows = area.height.saturating_sub(5) as usize;
     let visible = state.visible_sessions();
     let total = visible.len();
 
@@ -185,13 +191,19 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
     let end = (start + available_rows).min(total);
     let window = &visible[start..end];
 
+    let max_tokens = visible
+        .iter()
+        .map(|idx| state.report.sessions[*idx].total_tokens)
+        .max()
+        .unwrap_or(0);
+
     let items: Vec<ListItem> = window
         .iter()
         .enumerate()
         .map(|(row, idx)| {
             let rank = start + row + 1;
             let session = &state.report.sessions[*idx];
-            hotspot_row(session, rank)
+            hotspot_row(session, rank, max_tokens)
         })
         .collect();
 
@@ -211,6 +223,7 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
             Constraint::Length(1), // section header
             Constraint::Length(1), // blank line
             Constraint::Length(1), // column headers
+            Constraint::Length(1), // separator
             Constraint::Min(1),   // list
             Constraint::Length(1), // footer indicator
         ])
@@ -219,8 +232,9 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(header_line), inner_layout[0]);
     // inner_layout[1] is the blank separator line
     frame.render_widget(Paragraph::new(col_header), inner_layout[2]);
+    frame.render_widget(Paragraph::new(separator), inner_layout[3]);
 
-    // Subtle background tint — preserves original span colors
+    // Subtle dark-gray background for selected row
     let highlight_style = if is_active {
         Style::default().bg(palette::HIGHLIGHT_BG)
     } else {
@@ -235,35 +249,62 @@ fn render_hotspots(frame: &mut Frame, area: Rect, state: &AppState) {
         let selected_in_window = selected.saturating_sub(start);
         list_state.select(Some(selected_in_window));
     }
-    frame.render_stateful_widget(list, inner_layout[3], &mut list_state);
+    frame.render_stateful_widget(list, inner_layout[4], &mut list_state);
 
     frame.render_widget(
         Paragraph::new(footer_indicator).alignment(Alignment::Center),
-        inner_layout[4],
+        inner_layout[5],
     );
 }
 
-fn hotspot_row(session: &SessionAnalysis, rank: usize) -> ListItem<'static> {
+fn hotspot_row(session: &SessionAnalysis, rank: usize, max_tokens: u64) -> ListItem<'static> {
     let cost = if session.est_cost > 0.0 {
         fmt::cost(session.est_cost)
     } else {
         "-".to_string()
     };
 
+    // Dim cheap rows ($0.01–$0.03) to reduce visual noise
+    let is_cheap = session.est_cost > 0.0 && session.est_cost <= 0.03;
+
     let rank_style = if rank <= 3 {
         Style::default()
             .fg(palette::WARNING)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(palette::DIM)
+        let mut s = Style::default().fg(palette::DIM);
+        if is_cheap {
+            s = s.add_modifier(Modifier::DIM);
+        }
+        s
     };
+
     let text_style = if rank <= 3 {
         Style::default()
             .fg(palette::TEXT)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(palette::DIM)
+        let mut s = Style::default().fg(palette::DIM);
+        if is_cheap {
+            s = s.add_modifier(Modifier::DIM);
+        }
+        s
     };
+
+    let value_style = {
+        let mut s = Style::default().fg(palette::DIM);
+        if is_cheap {
+            s = s.add_modifier(Modifier::DIM);
+        }
+        s
+    };
+
+    // Fixed-width flags column: max is all 5 pills =
+    // ` CTX ` ` READ ` ` BASH ` ` LOOP ` ` EXP ` = 5+1+6+1+6+1+6+1+5 = 32
+    const FLAGS_COL: usize = 32;
+
+    let flags_width = flags_char_width(session.flags);
+    let flags_pad = FLAGS_COL.saturating_sub(flags_width);
 
     let mut spans = vec![
         Span::styled(format!("{:>4}  ", rank), rank_style),
@@ -273,11 +314,11 @@ fn hotspot_row(session: &SessionAnalysis, rank: usize) -> ListItem<'static> {
         ),
         Span::styled(
             format!("{:>12}", clip_right(&cost, 10)),
-            Style::default().fg(palette::DIM),
+            value_style,
         ),
         Span::styled(
             format!("{:>12}", clip_right(&fmt::tokens(session.total_tokens), 10)),
-            Style::default().fg(palette::DIM),
+            value_style,
         ),
         Span::styled(
             format!("{:>8}%", session.cache_read_pct),
@@ -286,8 +327,42 @@ fn hotspot_row(session: &SessionAnalysis, rank: usize) -> ListItem<'static> {
         Span::raw("    "),
     ];
     spans.extend(flag_badges(session.flags));
+    spans.push(Span::raw(" ".repeat(flags_pad)));
+    spans.push(Span::raw(" "));
+    spans.push(token_bar(session.total_tokens, max_tokens, rank));
 
     ListItem::new(Line::from(spans))
+}
+
+/// Character width of rendered flag pills for a given set of flags.
+fn flags_char_width(flags: SessionFlags) -> usize {
+    let mut width = 0usize;
+    let mut count = 0usize;
+    if flags.context_heavy {
+        width += 5;
+        count += 1;
+    } // ` CTX `
+    if flags.read_heavy {
+        width += 6;
+        count += 1;
+    } // ` READ `
+    if flags.bash_heavy {
+        width += 6;
+        count += 1;
+    } // ` BASH `
+    if flags.repeated_loop {
+        width += 6;
+        count += 1;
+    } // ` LOOP `
+    if flags.expensive {
+        width += 5;
+        count += 1;
+    } // ` EXP `
+    if count == 0 {
+        1 // "-"
+    } else {
+        width + count - 1 // spaces between pills
+    }
 }
 
 fn render_recommendations(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -357,7 +432,7 @@ fn render_recommendations(frame: &mut Frame, area: Rect, state: &AppState) {
         })
         .collect();
 
-    // Subtle background tint — preserves original span colors
+    // Subtle dark-gray background for selected row
     let highlight_style = if is_active {
         Style::default().bg(palette::HIGHLIGHT_BG)
     } else {

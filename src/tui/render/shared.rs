@@ -9,18 +9,16 @@ use crate::cli::summary::SessionFlags;
 pub(crate) mod palette {
     use ratatui::style::Color;
 
+    pub const BG: Color = Color::Rgb(16, 22, 36);
+    pub const HIGHLIGHT_BG: Color = Color::Rgb(30, 50, 75);
     pub const ACCENT: Color = Color::Cyan;
     pub const ALERT: Color = Color::LightRed;
     pub const BASH: Color = Color::LightBlue;
     pub const BORDER: Color = Color::DarkGray;
     pub const CAUTION: Color = Color::Yellow;
     pub const DIM: Color = Color::Rgb(140, 140, 140);
-    pub const HIGHLIGHT_BG: Color = Color::Rgb(40, 50, 60);
-    pub const LOOP: Color = Color::Magenta;
     pub const MUTED: Color = Color::Gray;
     pub const SECONDARY_TEXT: Color = Color::DarkGray;
-    #[allow(dead_code)]
-    pub const SUBTLE_BORDER: Color = Color::Gray;
     pub const TEXT: Color = Color::White;
     pub const WARNING: Color = Color::LightYellow;
 }
@@ -56,6 +54,7 @@ pub(crate) fn clip_right(value: &str, width: usize) -> String {
 
 // --- Badge rendering ---
 
+/// Outlined badge: `[LABEL]` with colored text, no background.
 pub(crate) fn badge_span(label: &str, color: Color) -> Span<'static> {
     Span::styled(
         format!("[{label}]"),
@@ -63,28 +62,38 @@ pub(crate) fn badge_span(label: &str, color: Color) -> Span<'static> {
     )
 }
 
-/// Render session flags as a sequence of pill badge spans.
-/// All applicable flags are shown (expensive is never suppressed).
+/// Flag colors for outlined badges.
+mod flag_color {
+    use ratatui::style::Color;
+    pub const CTX: Color = Color::LightRed;
+    pub const READ: Color = Color::Yellow;
+    pub const BASH: Color = Color::Cyan;
+    pub const LOOP: Color = Color::Indexed(208); // orange
+    pub const EXP: Color = Color::Magenta;
+    pub const EDIT: Color = Color::Cyan;
+}
+
+/// Render session flags as outlined `[LABEL]` badges.
 pub(crate) fn flag_badges(flags: SessionFlags) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if flags.context_heavy {
-        spans.push(badge_span("CTX", palette::ALERT));
+        spans.push(badge_span("CTX", flag_color::CTX));
         spans.push(Span::raw(" "));
     }
     if flags.read_heavy {
-        spans.push(badge_span("READ", palette::CAUTION));
+        spans.push(badge_span("READ", flag_color::READ));
         spans.push(Span::raw(" "));
     }
     if flags.bash_heavy {
-        spans.push(badge_span("BASH", palette::BASH));
+        spans.push(badge_span("BASH", flag_color::BASH));
         spans.push(Span::raw(" "));
     }
     if flags.repeated_loop {
-        spans.push(badge_span("LOOP", palette::LOOP));
+        spans.push(badge_span("LOOP", flag_color::LOOP));
         spans.push(Span::raw(" "));
     }
     if flags.expensive {
-        spans.push(badge_span("EXP", palette::WARNING));
+        spans.push(badge_span("EXP", flag_color::EXP));
         spans.push(Span::raw(" "));
     }
     if spans.is_empty() {
@@ -95,7 +104,7 @@ pub(crate) fn flag_badges(flags: SessionFlags) -> Vec<Span<'static>> {
     spans
 }
 
-/// Render turn-level signal strings as badge spans.
+/// Render turn-level signal strings as outlined badges.
 pub(crate) fn signal_badges(signals: &[String]) -> Vec<Span<'static>> {
     if signals.is_empty() {
         return vec![Span::styled("-", Style::default().fg(palette::MUTED))];
@@ -103,24 +112,29 @@ pub(crate) fn signal_badges(signals: &[String]) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for signal in signals.iter().take(4) {
         let (label, color) = if signal.contains("context-heavy") {
-            ("CTX".to_string(), palette::ALERT)
+            ("CTX", flag_color::CTX)
         } else if signal.contains("read-heavy") {
-            ("READ".to_string(), palette::CAUTION)
+            ("READ", flag_color::READ)
         } else if signal.contains("bash-heavy") {
-            ("BASH".to_string(), palette::BASH)
+            ("BASH", flag_color::BASH)
         } else if signal.contains("repeated") {
-            ("LOOP".to_string(), palette::LOOP)
+            ("LOOP", flag_color::LOOP)
         } else if signal.contains("expensive") {
-            ("EXP".to_string(), palette::WARNING)
+            ("EXP", flag_color::EXP)
         } else if signal.contains("edit-heavy") {
-            ("EDIT".to_string(), palette::ACCENT)
+            ("EDIT", flag_color::EDIT)
         } else {
-            (clip_right(signal, 8), palette::SECONDARY_TEXT)
+            let l = clip_right(signal, 8);
+            spans.push(badge_span(&l, palette::SECONDARY_TEXT));
+            spans.push(Span::raw(" "));
+            continue;
         };
-        spans.push(badge_span(&label, color));
+        spans.push(badge_span(label, color));
         spans.push(Span::raw(" "));
     }
-    spans.pop();
+    if !spans.is_empty() {
+        spans.pop();
+    }
     spans
 }
 
@@ -129,6 +143,29 @@ pub(crate) fn priority_badge(priority: Priority) -> Span<'static> {
         Priority::High => badge_span("HIGH", palette::ALERT),
         Priority::Medium => badge_span("MED", palette::CAUTION),
     }
+}
+
+/// Proportional token bar using `█` characters.
+pub(crate) fn token_bar(tokens: u64, max_tokens: u64, rank: usize) -> Span<'static> {
+    const BAR_MAX: usize = 20;
+
+    if tokens == 0 || max_tokens == 0 {
+        return Span::raw("");
+    }
+
+    let filled = ((tokens as f64 / max_tokens as f64) * BAR_MAX as f64).round() as usize;
+    if filled == 0 {
+        return Span::raw("");
+    }
+    let filled = filled.min(BAR_MAX);
+
+    let color = match rank {
+        1 => Color::Indexed(214), // amber
+        2 | 3 => Color::Cyan,
+        _ => Color::Indexed(242), // dim gray
+    };
+
+    Span::styled("█".repeat(filled), Style::default().fg(color))
 }
 
 // --- Style helpers ---
