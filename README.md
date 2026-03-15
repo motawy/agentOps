@@ -1,10 +1,10 @@
-# AgentOps (Phase 1)
+# AgentOps
 
 ### Personal Observability for Claude Code Sessions
 
 ## Overview
 
-AgentOps is a lightweight CLI tool that provides **live observability and cost intelligence for Claude Code sessions**.
+AgentOps is a lightweight CLI and terminal dashboard that provides **live observability and cost intelligence for Claude Code sessions**.
 
 Claude Code already exposes useful signals (hooks, session lifecycle events, tool calls, compaction events, etc.), but these are currently **hard to inspect in real time or analyze after the session ends**.
 
@@ -14,8 +14,8 @@ The goal of Phase 1 is **not organization-wide monitoring**, but **personal visi
 
 * What is my agent doing right now?
 * Which session is consuming the most tokens?
-* Which tasks are the biggest token sinks?
-* Why did a session suddenly spike in cost?
+* Where is token spend concentrated?
+* What action should I take to reduce waste?
 
 AgentOps answers these questions without modifying Claude Code or requiring enterprise access.
 
@@ -178,15 +178,57 @@ agentops inspect abc123 --raw   # full event timeline
 
 ## 5. Aggregate Summary
 
-Cross-session stats: total sessions, events, tool calls, token usage (input/output/cache), top tools, top repos, and most active sessions.
+Cross-session stats and optimization reporting built from a shared report model.
 
 ```
-agentops summary
+agentops summary                    # compact, glanceable report
+agentops summary --explain          # detailed optimization report
+agentops summary --emit-claude-md   # triggered snippets only
+agentops summary --json             # structured output
+agentops summary --week             # time-filtered window
 ```
+
+Default `summary` stays compact: headline metrics, top tools/repos, biggest sessions, key findings, and compact recommendations.
+
+`summary --explain` adds:
+
+* cost concentration metrics
+* observed patterns
+* ranked cost drivers
+* full recommendation blocks
+* optional AI notes when available
+
+`summary --emit-claude-md` is snippet-only output for copy-pasting the triggered rules into `CLAUDE.md`.
 
 ---
 
-## 6. Turn Model & Signals
+## 6. Interactive Dashboard
+
+Terminal dashboard for exploring hotspots, session details, and triggered recommendations without reading a long text report.
+
+```
+agentops tui
+agentops tui --week
+```
+
+Current dashboard layout:
+
+* header + metric cards
+* left: cost signals + hotspots list
+* right: selected hotspot details
+* bottom: action center + selected recommendation
+
+Controls:
+
+* `j` / `k` or arrows — move selection
+* `Tab` — switch interactive pane
+* `f` — cycle hotspot filter
+* `s` — cycle sort mode
+* `q` — quit
+
+---
+
+## 7. Turn Model & Signals
 
 Events are grouped into turns (UserPromptSubmit → tool calls → Stop). Each turn tracks tool counts, bash commands, and files touched.
 
@@ -198,7 +240,7 @@ Signal heuristics flag notable patterns:
 
 ---
 
-## 7. Token Reporting
+## 8. Token Reporting
 
 Token data comes from Claude Code's transcript JSONL files, parsed at query time. Reports input tokens, output tokens, cache creation tokens, and cache read tokens. Also extracts the model name.
 
@@ -206,7 +248,7 @@ Per-turn token attribution groups all assistant messages between real user promp
 
 ---
 
-## 8. Estimated Cost
+## 9. Estimated Cost
 
 Session and per-turn estimated costs are computed from token usage and a user-editable pricing config at `~/.agentops/pricing.json`. Created with defaults on first run. Model names from transcripts are matched by substring against profile patterns.
 
@@ -264,7 +306,8 @@ agentops ingest --hook-type <type>   # hook event ingestion from stdin
 agentops live [--raw]                # live session monitor
 agentops sessions                    # session list
 agentops inspect <session> [--raw]   # session detail
-agentops summary                     # aggregate stats
+agentops summary [flags]             # compact or detailed reporting
+agentops tui [time-filter flags]     # interactive dashboard
 ```
 
 ---
@@ -283,8 +326,10 @@ All deliverables shipped plus extras:
 6. Aggregate summary with token totals (bonus)
 7. Transcript-based token reporting (bonus)
 8. Turn model with signal detection (bonus)
-9. Estimated session cost from pricing config (Phase 2)
-10. Per-turn token attribution and cost (Phase 2)
+9. Estimated session cost from pricing config
+10. Per-turn token attribution and cost
+11. Deterministic recommendation engine with `CLAUDE.md` snippets
+12. Interactive TUI dashboard for hotspots and actions
 
 ---
 
@@ -293,7 +338,6 @@ All deliverables shipped plus extras:
 * `agentops top` (token leaderboard)
 * `agentops waste-report` (waste heuristics)
 * organization-wide telemetry
-* dashboards
 * multi-user aggregation
 * SaaS backend
 * full prompt capture
@@ -305,11 +349,11 @@ All deliverables shipped plus extras:
 
 ## Phase 2
 
-Cost analytics
+Deeper optimization workflows
 
-* token burn rate
-* repo cost attribution
-* task classification
+* richer action tracking
+* session handoff analysis
+* better snippet generation and review workflows
 
 ## Phase 3
 
